@@ -4,10 +4,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use super::transport::{Connect, FlowId, NatTransport};
+use std::sync::{Arc, Mutex};
+use super::transport::{Connect, FlowId, NatTransport, Resolve};
 use super::HostFwdSpec;
 
 pub(super) const MAX_CONNECTS: usize = 8;
@@ -65,6 +66,9 @@ pub struct StdTransport {
     forwards: Vec<HostFwd>,
     next: FlowId,
     resolver: [u8; 4],
+    /// Completed name lookups, waiting for the NAT to poll `resolved()`.
+    dns_done: Arc<Mutex<VecDeque<(u32, Resolve)>>>,
+    next_dns: u32,
 }
 
 impl Default for StdTransport {
@@ -72,7 +76,12 @@ impl Default for StdTransport {
 }
 
 impl StdTransport {
-    pub fn new() -> Self { Self { tcp: HashMap::new(), udp: HashMap::new(), forwards: Vec::new(), next: 0, resolver: host_resolver() } }
+    pub fn new() -> Self {
+        Self {
+            tcp: HashMap::new(), udp: HashMap::new(), forwards: Vec::new(), next: 0,
+            resolver: host_resolver(), dns_done: Arc::new(Mutex::new(VecDeque::new())), next_dns: 1,
+        }
+    }
 
     /// Bind one host TCP port; its connections reach the NAT through `tcp_accept`, which delivers
     /// each as a SYN to `spec.guest_ip:guest_port`. A UDP port's senders reach it through
@@ -223,6 +232,27 @@ impl NatTransport for StdTransport {
 
     fn resolver(&self) -> [u8; 4] { self.resolver }
 
+    /// Resolve A/AAAA queries with the host's own resolver (`getaddrinfo`): on Android that is
+    /// netd, which answers from the phone's current network (domestic CDN edges near the user),
+    /// unlike a fixed 1.1.1.1 which hands out far-away global edges and can stall or fail there.
+    fn resolve(&mut self, name: &str, qtype: u16) -> Option<u32> {
+        let id = self.next_dns;
+        self.next_dns = self.next_dns.wrapping_add(1).max(1);
+        let done = Arc::clone(&self.dns_done);
+        let name = name.to_string();
+        std::thread::Builder::new().name("nat-dns".into()).spawn(move || {
+            let result = resolve_name(&name, qtype);
+            if let Ok(mut q) = done.lock() {
+                q.push_back((id, result));
+            }
+        }).ok()?;
+        Some(id)
+    }
+
+    fn resolved(&mut self) -> Option<(u32, Resolve)> {
+        self.dns_done.lock().ok()?.pop_front()
+    }
+
     fn tcp_accept(&mut self) -> Option<(FlowId, [u8; 4], u16)> {
         for i in 0..self.forwards.len() {
             loop {
@@ -245,6 +275,36 @@ impl NatTransport for StdTransport {
     }
 
     fn udp_accept(&mut self, max: usize) -> Vec<(FlowId, [u8; 4], u16)> { self.read_udp_forwards(max) }
+}
+
+/// `getaddrinfo` for one guest query. AAAA queries answer NOERROR with no records so the
+/// guest falls back to IPv4 A records (the NAT only relays IPv4 flows).
+fn resolve_name(name: &str, qtype: u16) -> Resolve {
+    if qtype == 28 {
+        return Resolve::Addrs(Vec::new(), 60);
+    }
+    if qtype != 1 {
+        return Resolve::Failed(2);
+    }
+    match (name, 0u16).to_socket_addrs() {
+        Ok(it) => {
+            let mut addrs: Vec<[u8; 4]> = Vec::new();
+            for sa in it {
+                if let SocketAddr::V4(v4) = sa {
+                    let octets = v4.ip().octets();
+                    if !addrs.contains(&octets) && addrs.len() < 4 {
+                        addrs.push(octets);
+                    }
+                }
+            }
+            if addrs.is_empty() {
+                Resolve::Failed(3)
+            } else {
+                Resolve::Addrs(addrs, 60)
+            }
+        }
+        Err(e) => Resolve::Failed(if e.kind() == ErrorKind::NotFound { 3 } else { 2 }),
+    }
 }
 
 fn host_resolver() -> [u8; 4] {
