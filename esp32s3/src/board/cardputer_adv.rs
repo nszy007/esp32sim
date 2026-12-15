@@ -246,14 +246,14 @@ impl CardputerAdv {
             out[..n].copy_from_slice(&p.gram[..n]);
             return out;
         }
-        // MADCTL bit 3 (BGR) says the controller is sent BGR565: the host renders RGB565.
-        let bgr = p.madctl & 0x08 != 0;
+        // The panel RAM word is handed to the host as sent (the Cardputer-Adv firmware's own
+        // palette: orange lines/text). Do not apply the MADCTL BGR swap here: that produced the
+        // wrong (blue) theme compared with the real firmware look.
         for py in 0..PANEL_H {
             let col = 186 - py;
             for px in 0..PANEL_W {
                 let row = 279 - px;
-                let c = p.gram[row * RAM_W + col];
-                out[py * PANEL_W + px] = if bgr { ((c & 0x1F) << 11) | (c & 0x07E0) | (c >> 11) } else { c };
+                out[py * PANEL_W + px] = p.gram[row * RAM_W + col];
             }
         }
         out
