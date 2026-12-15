@@ -92,6 +92,8 @@ fn main() {
     let mut audio_total = 0usize;
     let mut peak = 0i16;
     let mut jit_off = false;
+    let mut wav_file = std::env::var("SMOKE_WAV").ok().map(|p| std::fs::File::create(p).expect("create SMOKE_WAV"));
+    let mut pcm_log = std::env::var("SMOKE_PCM_LOG").ok().map(|p| std::fs::File::create(p).expect("create SMOKE_PCM_LOG"));
 
     let wall0 = Instant::now();
     let total_ms = (seconds * 1000.0) as u64;
@@ -134,8 +136,18 @@ fn main() {
             frames += 1;
             frame_hash = frame.iter().fold(1469598103934665603u64, |h, &p| (h ^ p as u64).wrapping_mul(1099511628211));
         }
+        let before = audio.len();
         let n = take_audio(emu, &mut audio);
         audio_total += n;
+        if let Some(f) = wav_file.as_mut() {
+            use std::io::Write;
+            for s in &audio[before..] { f.write_all(&s.to_le_bytes()).expect("wav write"); }
+        }
+        if let Some(f) = pcm_log.as_mut() {
+            use std::io::Write;
+            writeln!(f, "{ms} {n}").expect("pcm log write");
+        }
+        if wav_file.is_some() || pcm_log.is_some() { audio.clear(); }
         if n > 0 {
             let m = audio.iter().map(|s| s.abs()).max().unwrap_or(0);
             if m > peak {
@@ -173,6 +185,11 @@ fn main() {
         "[smoke] i2c transactions: bus0={} bus1={}",
         unsafe { esp32sim_a_i2c_transactions(emu, 0) },
         unsafe { esp32sim_a_i2c_transactions(emu, 1) }
+    );
+    println!(
+        "[smoke] jit_active={} jit_instructions={}",
+        unsafe { esp32sim_a_jit_active(emu) },
+        unsafe { esp32sim_a_jit_instructions(emu) }
     );
     let mut rep = vec![0u8; 2048];
     let n = unsafe { esp32sim_a_report(emu, rep.as_mut_ptr(), rep.len()) } as usize;

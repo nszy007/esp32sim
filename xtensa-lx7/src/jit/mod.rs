@@ -32,16 +32,30 @@ mod native {
     // ------------------------------------------------------------------ executable memory
     extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
         #[cfg(target_os = "macos")] fn pthread_jit_write_protect_np(enabled: c_int);
         #[cfg(target_os = "macos")] fn sys_icache_invalidate(start: *mut c_void, len: usize);
         #[cfg(target_os = "linux")] fn __clear_cache(start: *mut c_void, end: *mut c_void);
+        #[cfg(target_os = "android")] fn ftruncate(fd: c_int, len: i64) -> c_int;
+        #[cfg(target_os = "android")] fn close(fd: c_int) -> c_int;
+        #[cfg(target_os = "android")] fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
     }
 
-    /// Bionic does not export `__clear_cache`; clean the data cache to the point of unification,
-    /// invalidate the instruction cache over the same range, then fence.
+    /// `SYS_memfd_create` on aarch64 Linux/Android.
     #[cfg(target_os = "android")]
-    unsafe fn clear_cache_android(start: *mut u8, end: *mut u8) {
-        let (lo, hi) = (start as usize & !63, end as usize);
+    const SYS_MEMFD_CREATE: std::ffi::c_long = 279;
+    #[cfg(target_os = "android")]
+    const MFD_CLOEXEC: c_int = 0x0001;
+    #[cfg(target_os = "android")]
+    const MFD_EXEC: c_int = 0x0010;
+
+    /// Bionic does not export `__clear_cache`. `clean` is the writable alias the code was written
+    /// through and `exec` the executable alias it will be run from (the same on Android < 10,
+    /// distinct memfd views on newer Android): clean the data cache to the point of unification
+    /// at `clean`, invalidate the instruction cache at `exec`, then fence.
+    #[cfg(target_os = "android")]
+    unsafe fn clear_cache_android(clean: *mut u8, exec: *mut u8, len: usize) {
+        let (lo, hi) = (clean as usize & !63, clean as usize + len);
         let mut p = lo;
         while p < hi {
             // SAFETY: `dc cvau` only performs maintenance on the address holding generated code.
@@ -50,6 +64,7 @@ mod native {
         }
         // SAFETY: barriers have no memory operands and only order this thread's cache maintenance.
         unsafe { std::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+        let (lo, hi) = (exec as usize & !63, exec as usize + len);
         let mut p = lo;
         while p < hi {
             // SAFETY: `ic ivau` invalidates the instruction cache for the freshly written code.
@@ -60,7 +75,7 @@ mod native {
         unsafe { std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
     }
 
-    pub struct CodeCache { base: *mut u8, size: usize, used: usize }
+    pub struct CodeCache { base: *mut u8, exec: *mut u8, fd: c_int, size: usize, used: usize }
     // SAFETY: Moving the cache transfers ownership of its process-local mapping. Access to the
     // mapping remains synchronized through the cache.
     unsafe impl Send for CodeCache {}
@@ -70,6 +85,12 @@ mod native {
 
     impl CodeCache {
         pub fn new(size: usize) -> Option<CodeCache> {
+            // Android 10+ (apps targeting API 29+) enforces W^X: anonymous executable mappings
+            // are refused, so the old RWX mmap silently failed and the emulator fell back to the
+            // interpreter. Use the ART JIT approach instead: a memfd mapped twice as MAP_SHARED,
+            // one RW (never executable) view to write code and one RX view to run it.
+            #[cfg(target_os = "android")]
+            if let Some(cache) = Self::new_android_memfd(size) { return Some(cache); }
             #[cfg(target_os = "macos")] let flags = 0x0002 | 0x1000 | 0x0800;   // PRIVATE | ANON | JIT
             #[cfg(target_os = "linux")] let flags = 0x0002 | 0x0020;            // PRIVATE | ANONYMOUS
             #[cfg(target_os = "android")] let flags = 0x0002 | 0x0020;          // PRIVATE | ANONYMOUS
@@ -77,7 +98,40 @@ mod native {
             // integer flags borrow no memory, and failure is checked before the pointer is stored.
             let p = unsafe { mmap(std::ptr::null_mut(), size, 7, flags, -1, 0) };
             if p as isize == -1 || p.is_null() { return None; }
-            Some(CodeCache { base: p as *mut u8, size, used: 0 })
+            Some(CodeCache { base: p as *mut u8, exec: p as *mut u8, fd: -1, size, used: 0 })
+        }
+
+        /// Dual-view executable cache on a memfd (W^X compliant; what ART's JIT uses on
+        /// Android 10+). Returns None if the kernel refuses, letting `new` try the old mapping.
+        #[cfg(target_os = "android")]
+        fn new_android_memfd(size: usize) -> Option<CodeCache> {
+            let name = b"esp32sim-jit\0";
+            // SAFETY: `name` is a valid NUL-terminated string and the syscall only creates an fd.
+            let mut fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr() as *const c_void, MFD_CLOEXEC | MFD_EXEC) } as c_int;
+            if fd < 0 {
+                // Kernels before MFD_EXEC (Linux 6.3) reject unknown flags.
+                // SAFETY: same as above.
+                fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr() as *const c_void, MFD_CLOEXEC) } as c_int;
+            }
+            if fd < 0 { return None; }
+            // SAFETY: `fd` is a fresh memfd owned by this call.
+            if unsafe { ftruncate(fd, size as i64) } != 0 {
+                unsafe { close(fd); }
+                return None;
+            }
+            // SAFETY: null address lets the kernel choose; the fd is valid and sized to `size`.
+            let w = unsafe { mmap(std::ptr::null_mut(), size, 0x3, 0x0001, fd, 0) }; // PROT_READ|PROT_WRITE, MAP_SHARED
+            if w as isize == -1 || w.is_null() {
+                unsafe { close(fd); }
+                return None;
+            }
+            // SAFETY: same memfd, second shared view; this one is executable and never writable.
+            let x = unsafe { mmap(std::ptr::null_mut(), size, 0x5, 0x0001, fd, 0) }; // PROT_READ|PROT_EXEC, MAP_SHARED
+            if x as isize == -1 || x.is_null() {
+                unsafe { munmap(w, size); close(fd); }
+                return None;
+            }
+            Some(CodeCache { base: w as *mut u8, exec: x as *mut u8, fd, size, used: 0 })
         }
         pub fn remaining(&self) -> usize { self.size - self.used }
         pub fn used(&self) -> usize { self.used }
@@ -96,7 +150,7 @@ mod native {
                 #[cfg(target_os = "macos")] pthread_jit_write_protect_np(1);
                 #[cfg(target_os = "macos")] sys_icache_invalidate(self.base.add(off) as *mut c_void, bytes);
                 #[cfg(target_os = "linux")] __clear_cache(self.base.add(off) as *mut c_void, self.base.add(off + bytes) as *mut c_void);
-                #[cfg(target_os = "android")] clear_cache_android(self.base.add(off), self.base.add(off + bytes));
+                #[cfg(target_os = "android")] clear_cache_android(self.base.add(off), self.exec.add(off), bytes);
             }
             self.used += bytes;
             Some(off as u32)
@@ -104,7 +158,18 @@ mod native {
         /// Copy the executable address without retaining a reference to this cache.
         /// Calling it requires the published-code and lifetime guarantees of `run`.
         pub fn entry_point(&self, off: u32) -> *const u8 {
-            self.base.wrapping_add(off as usize)
+            self.exec.wrapping_add(off as usize)
+        }
+    }
+
+    impl Drop for CodeCache {
+        fn drop(&mut self) {
+            // SAFETY: both mappings were created by `new` for this cache and are no longer used.
+            unsafe {
+                if self.exec != self.base { munmap(self.exec as *mut c_void, self.size); }
+                munmap(self.base as *mut c_void, self.size);
+                if self.fd >= 0 { close(self.fd); }
+            }
         }
     }
 

@@ -292,6 +292,16 @@ pub unsafe extern "C" fn esp32sim_a_jit_instructions(e: *mut Emu) -> u64 {
     e.m.cores.iter().map(|c| c.blocks.jit_instructions).sum()
 }
 
+/// 1 when the block JIT has executable code memory and is active on any core (0: interpreter).
+///
+/// # Safety
+/// `e` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_a_jit_active(e: *mut Emu) -> u32 {
+    let e = unsafe { &*e };
+    u32::from(e.m.cores.iter().any(|c| c.blocks.jit_active()))
+}
+
 /// Enable (1) or disable (0) the block JIT. It is on by default where the host has a backend.
 ///
 /// # Safety
