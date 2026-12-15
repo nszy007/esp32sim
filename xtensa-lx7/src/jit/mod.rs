@@ -13,10 +13,10 @@
 //! is executed by calling back into `exec_insn` through `Helpers::exec`.
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))]
 pub use emu_core::jit_a64 as a64;
 
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))]
 mod native {
     use super::a64::{Asm, Cond, Label, Reg, SP, ZR};
     use crate::block::BlockInsn;
@@ -37,6 +37,29 @@ mod native {
         #[cfg(target_os = "linux")] fn __clear_cache(start: *mut c_void, end: *mut c_void);
     }
 
+    /// Bionic does not export `__clear_cache`; clean the data cache to the point of unification,
+    /// invalidate the instruction cache over the same range, then fence.
+    #[cfg(target_os = "android")]
+    unsafe fn clear_cache_android(start: *mut u8, end: *mut u8) {
+        let (lo, hi) = (start as usize & !63, end as usize);
+        let mut p = lo;
+        while p < hi {
+            // SAFETY: `dc cvau` only performs maintenance on the address holding generated code.
+            unsafe { std::arch::asm!("dc cvau, {0}", in(reg) p, options(nostack, preserves_flags)) };
+            p += 64;
+        }
+        // SAFETY: barriers have no memory operands and only order this thread's cache maintenance.
+        unsafe { std::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+        let mut p = lo;
+        while p < hi {
+            // SAFETY: `ic ivau` invalidates the instruction cache for the freshly written code.
+            unsafe { std::arch::asm!("ic ivau, {0}", in(reg) p, options(nostack, preserves_flags)) };
+            p += 64;
+        }
+        // SAFETY: finish the invalidate and synchronise the instruction stream with the new code.
+        unsafe { std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+    }
+
     pub struct CodeCache { base: *mut u8, size: usize, used: usize }
     // SAFETY: Moving the cache transfers ownership of its process-local mapping. Access to the
     // mapping remains synchronized through the cache.
@@ -49,6 +72,7 @@ mod native {
         pub fn new(size: usize) -> Option<CodeCache> {
             #[cfg(target_os = "macos")] let flags = 0x0002 | 0x1000 | 0x0800;   // PRIVATE | ANON | JIT
             #[cfg(target_os = "linux")] let flags = 0x0002 | 0x0020;            // PRIVATE | ANONYMOUS
+            #[cfg(target_os = "android")] let flags = 0x0002 | 0x0020;          // PRIVATE | ANONYMOUS
             // SAFETY: A null address lets the operating system select the mapping. The length and
             // integer flags borrow no memory, and failure is checked before the pointer is stored.
             let p = unsafe { mmap(std::ptr::null_mut(), size, 7, flags, -1, 0) };
@@ -72,6 +96,7 @@ mod native {
                 #[cfg(target_os = "macos")] pthread_jit_write_protect_np(1);
                 #[cfg(target_os = "macos")] sys_icache_invalidate(self.base.add(off) as *mut c_void, bytes);
                 #[cfg(target_os = "linux")] __clear_cache(self.base.add(off) as *mut c_void, self.base.add(off + bytes) as *mut c_void);
+                #[cfg(target_os = "android")] clear_cache_android(self.base.add(off), self.base.add(off + bytes));
             }
             self.used += bytes;
             Some(off as u32)
@@ -630,7 +655,7 @@ mod native {
     #[allow(dead_code)] fn _uses(_: Label, _: Trap) {}
 }
 
-#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))))]
+#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android")))))]
 mod native {
     use crate::block::BlockInsn;
     use crate::bus::Bus;

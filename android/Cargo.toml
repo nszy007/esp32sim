@@ -1,0 +1,14 @@
+[package]
+name = "esp32sim-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native C ABI for the Cardputer-Adv board, packaged as libesp32sim.so for the Android app"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+esp32s3 = { path = "../esp32s3" }
+esp-soc = { path = "../esp-soc" }
+xtensa-lx7 = { path = "../xtensa-lx7" }

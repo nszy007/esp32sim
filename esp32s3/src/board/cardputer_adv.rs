@@ -21,6 +21,24 @@ pub const PIN_LCD_CS: u8 = 37;
 pub const PIN_LCD_BL: u8 = 38;
 pub const PIN_TCA_INT: u8 = 11;
 
+/// The Cardputer v1-style 74HC138 GPIO keypad matrix that some firmware (e.g. OnlineFM) scans
+/// even on the -Adv: three address outputs (GPIO 8, 9, 11) select one of eight rows, seven column
+/// inputs (GPIO 13, 15, 3, 4, 5, 6, 7) read low (against their pull-ups) for a pressed key.
+pub const MATRIX_ROW_PINS: [u8; 3] = [8, 9, 11];
+pub const MATRIX_COL_PINS: [u8; 7] = [13, 15, 3, 4, 5, 6, 7];
+
+/// The 74HC138 row a key code (see `tca_key_code`) sits on when scanned, and its column bit.
+pub fn matrix_row_of(code: u8) -> Option<u8> {
+    let key_row = (code % 10).checked_sub(1)?;
+    if key_row >= 8 || code / 10 >= 7 {
+        return None;
+    }
+    Some(if key_row < 4 { 7 - key_row } else { 3 - (key_row - 4) })
+}
+
+/// Key code for a Cardputer keymap coordinate, as the TCA8418 and the matrix both number it.
+pub fn tca_key_code(row: u8, col: u8) -> u8 { (col / 2) * 10 + row + (col % 2) * 4 + 1 }
+
 /// RDDID answer of the Cardputer-Adv ST7789V2 glass (M5GFX probes it bit-banged before SPI2).
 const PANEL_ID: [u8; 4] = [0x85, 0x85, 0x52, 0xFF];
 
@@ -141,6 +159,10 @@ pub struct CardputerAdv {
     edges: Vec<BoardEdge>,
     frames: u64,
     spi_bytes: [u64; 4],
+    /// key codes currently held (both TCA8418 and the legacy GPIO matrix read them)
+    keys_down: Vec<u8>,
+    /// which matrix column lines are currently driven low (bit i = MATRIX_COL_PINS[i])
+    matrix_low_mask: u8,
 }
 
 impl Default for CardputerAdv {
@@ -166,12 +188,50 @@ impl CardputerAdv {
             edges: Vec::new(),
             frames: 0,
             spi_bytes: [0; 4],
+            keys_down: Vec::new(),
+            matrix_low_mask: 0,
         }
     }
 
-    /// Queue a keyboard event for firmware that uses the TCA8418 at I2C0 0x34.
+    /// A key press/release: recorded for both the TCA8418 at I2C0 0x34 and the legacy GPIO matrix.
     pub fn push_key(&mut self, code: u8, down: bool) {
+        if down {
+            if !self.keys_down.contains(&code) {
+                self.keys_down.push(code);
+            }
+        } else if let Some(pos) = self.keys_down.iter().position(|&c| c == code) {
+            self.keys_down.swap_remove(pos);
+        }
         self.tca.lock().unwrap().push_key(code, down);
+    }
+
+    /// Drive the matrix column lines for the row the firmware has selected on GPIO 8/9/11.
+    fn apply_matrix_row(&mut self, cycle: VirtualCycle, enabled: u64, output: u64) {
+        let row_mask = MATRIX_ROW_PINS.iter().fold(0u64, |m, &p| m | (1u64 << p));
+        let mut low = 0u8;
+        let mut row = 0xffu8;
+        if enabled & row_mask == row_mask {
+            row = (((output >> 8) & 3) | (((output >> 11) & 1) << 2)) as u8;
+            for &code in &self.keys_down {
+                if matrix_row_of(code) == Some(row) && code / 10 < 7 {
+                    low |= 1 << (code / 10);
+                }
+            }
+        }
+        if std::env::var_os("ESP32SIM_MATRIX_LOG").is_some()
+            && low != self.matrix_low_mask
+        {
+            eprintln!("[matrix] cycle={} enabled={:#x} output={:#x} row={} low={:#x} keys={:?}", cycle, enabled, output, row, low, self.keys_down);
+        }
+        if low != self.matrix_low_mask {
+            let changed = low ^ self.matrix_low_mask;
+            for (i, &pin) in MATRIX_COL_PINS.iter().enumerate() {
+                if changed & (1 << i) != 0 {
+                    self.edges.push(BoardEdge { cycle, pin, level: low & (1 << i) == 0 });
+                }
+            }
+            self.matrix_low_mask = low;
+        }
     }
 
     /// The 240 x 135 glass view of the controller GRAM. The firmware addresses the ST7789V2
@@ -265,6 +325,7 @@ impl BoardModel for CardputerAdv {
         let dc_high = (output & (1u64 << PIN_LCD_DC)) != 0;
         let data_high = (output & (1u64 << PIN_LCD_MOSI)) != 0;
         self.probe_clock(cycle, enabled, output, dc_high, data_high);
+        self.apply_matrix_row(cycle, enabled, output);
     }
 
     fn spi_tx(&mut self, host: u8, data: &[u8]) {
@@ -309,6 +370,11 @@ impl BoardModel for CardputerAdv {
         Some((self.panel.gram.clone(), self.panel.cols, self.panel.rows))
     }
 
+    fn key_event(&mut self, code: u8, down: bool) -> bool {
+        self.push_key(code, down);
+        true
+    }
+
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let irq = self.tca.lock().unwrap().irq_asserted();
         vec![
@@ -319,6 +385,9 @@ impl BoardModel for CardputerAdv {
             (PIN_TCA_INT, !irq),
             (PIN_LCD_MOSI, self.probe_level),
         ]
+        .into_iter()
+        .chain(MATRIX_COL_PINS.iter().map(|&p| (p, self.matrix_low_mask & (1 << MATRIX_COL_PINS.iter().position(|&q| q == p).unwrap_or(0)) == 0)))
+        .collect()
     }
 
     fn released_inputs(&mut self) -> Vec<u8> {

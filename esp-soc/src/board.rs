@@ -177,6 +177,9 @@ pub trait BoardModel {
     /// with its own supply does. Not called at power-on.
     /// Appended to preserve the existing board vtable's hot-call offsets.
     fn guest_reset(&mut self, _cycle: VirtualCycle, _cause: u32) {}
+    /// A host-delivered keypad event (press/release with the board's own key code) on boards with
+    /// a keypad controller such as the TCA8418; false when the board has no such input.
+    fn key_event(&mut self, _code: u8, _down: bool) -> bool { false }
 }
 
 pub type Board = Box<dyn BoardModel>;
