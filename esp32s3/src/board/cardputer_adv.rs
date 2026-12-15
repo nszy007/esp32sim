@@ -1,0 +1,355 @@
+//! M5Stack Cardputer-Adv (ESP32-S3FN8): ST7789V2 240x135 LCD on GP-SPI2, TCA8418 keyboard
+//! controller at I2C0 0x34, BMI270 IMU at 0x69, ES8311 codec at 0x18 with I2S1 TX
+//! (BCLK 41, WS 43, DOUT 42). Backlight on GPIO 38, keyboard interrupt on GPIO 11 (active low).
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use esp_periph::i2c::{I2cDevice, Reg8Device};
+use esp_soc::board::{BoardEdge, BoardModel, VirtualCycle};
+use esp_soc::devices::DcsPanel;
+
+pub const PANEL_W: usize = 240;
+pub const PANEL_H: usize = 135;
+/// ST7789V2 controller RAM (240 x 320); the Cardputer-Adv glass shows a 240 x 135 window of it.
+pub const RAM_W: usize = 240;
+pub const RAM_H: usize = 320;
+
+pub const PIN_LCD_DC: u8 = 34;
+pub const PIN_LCD_MOSI: u8 = 35;
+pub const PIN_LCD_SCLK: u8 = 36;
+pub const PIN_LCD_CS: u8 = 37;
+pub const PIN_LCD_BL: u8 = 38;
+pub const PIN_TCA_INT: u8 = 11;
+
+/// RDDID answer of the Cardputer-Adv ST7789V2 glass (M5GFX probes it bit-banged before SPI2).
+const PANEL_ID: [u8; 4] = [0x85, 0x85, 0x52, 0xFF];
+
+/// TCA8418 keypad controller as the firmware drives it: register pointer + auto-increment,
+/// key-event count at 0x03, ten FIFO bytes at 0x04..=0x0D, and the KEY_INT status at 0x02.
+pub struct Tca8418State {
+    pub regs: [u8; 256],
+    pub ptr: u8,
+    pub first: bool,
+    pub fifo: VecDeque<u8>,
+    pub reads: u64,
+    pub writes: u64,
+}
+
+impl Tca8418State {
+    pub fn new() -> Self {
+        Tca8418State {
+            regs: [0u8; 256],
+            ptr: 0,
+            first: false,
+            fifo: VecDeque::new(),
+            reads: 0,
+            writes: 0,
+        }
+    }
+
+    /// Queue one key transition in TCA8418 event format: bit 7 = press, bits 0..6 = code.
+    pub fn push_key(&mut self, code: u8, down: bool) {
+        if self.fifo.len() >= 10 {
+            return;
+        }
+        let ev = (if down { 0x80 } else { 0x00 }) | (code & 0x7f);
+        self.fifo.push_back(ev);
+        self.regs[0x02] |= 1; // KEY_INT
+    }
+
+    pub fn irq_asserted(&self) -> bool {
+        !self.fifo.is_empty()
+    }
+
+    fn write_reg(&mut self, addr: u8, val: u8) {
+        if addr == 0x02 {
+            // write-one-to-clear status bits
+            self.regs[0x02] &= !val;
+            if !self.fifo.is_empty() {
+                self.regs[0x02] |= 1;
+            }
+        } else {
+            self.regs[addr as usize] = val;
+        }
+        self.writes += 1;
+    }
+
+    fn read_reg(&mut self) -> u8 {
+        let v = if self.ptr == 0x03 {
+            (self.fifo.len() as u8) & 0x0f
+        } else if (0x04..=0x0d).contains(&self.ptr) {
+            self.fifo.pop_front().unwrap_or(0)
+        } else {
+            self.regs[self.ptr as usize]
+        };
+        self.ptr = self.ptr.wrapping_add(1);
+        v
+    }
+}
+
+pub struct Tca8418Dev {
+    state: Arc<Mutex<Tca8418State>>,
+}
+
+impl Tca8418Dev {
+    pub fn new(state: Arc<Mutex<Tca8418State>>) -> Self {
+        Tca8418Dev { state }
+    }
+}
+
+impl I2cDevice for Tca8418Dev {
+    fn start(&mut self, read: bool) -> bool {
+        if !read {
+            self.state.lock().unwrap().first = true;
+        }
+        true
+    }
+
+    fn write(&mut self, b: u8) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.first {
+            s.ptr = b;
+            s.first = false;
+        } else {
+            let addr = s.ptr;
+            s.write_reg(addr, b);
+            s.ptr = addr.wrapping_add(1);
+        }
+        true
+    }
+
+    fn read(&mut self) -> u8 {
+        let mut s = self.state.lock().unwrap();
+        let v = s.read_reg();
+        s.reads += 1;
+        v
+    }
+}
+
+pub struct CardputerAdv {
+    pub panel: DcsPanel,
+    tca: Arc<Mutex<Tca8418State>>,
+    gpio_events: u64,
+    probe_selected: bool,
+    probe_prev_clk: bool,
+    probe_cmd: u8,
+    probe_bits: u8,
+    probe_read_bit: i32,
+    probe_level: bool,
+    probe_reads: u64,
+    release_probe_miso: bool,
+    edges: Vec<BoardEdge>,
+    frames: u64,
+    spi_bytes: [u64; 4],
+}
+
+impl Default for CardputerAdv {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CardputerAdv {
+    pub fn new() -> Self {
+        CardputerAdv {
+            panel: DcsPanel::new(RAM_W, RAM_H),
+            tca: Arc::new(Mutex::new(Tca8418State::new())),
+            gpio_events: 0,
+            probe_selected: false,
+            probe_prev_clk: false,
+            probe_cmd: 0,
+            probe_bits: 0,
+            probe_read_bit: -1,
+            probe_level: false,
+            probe_reads: 0,
+            release_probe_miso: false,
+            edges: Vec::new(),
+            frames: 0,
+            spi_bytes: [0; 4],
+        }
+    }
+
+    /// Queue a keyboard event for firmware that uses the TCA8418 at I2C0 0x34.
+    pub fn push_key(&mut self, code: u8, down: bool) {
+        self.tca.lock().unwrap().push_key(code, down);
+    }
+
+    /// The 240 x 135 glass view of the controller GRAM. The firmware addresses the ST7789V2
+    /// with M5GFX's panel offsets (40 / 53) inside the 240 x 320 RAM and MADCTL 0xff rotates
+    /// it; DcsPanel already applied MADCTL to the RAM address, so the visible glass pixel
+    /// (px, py) lives at RAM row (279 - px), column (186 - py).
+    pub fn visible_frame(&self) -> Vec<u16> {
+        let p = &self.panel;
+        let mut out = vec![0u16; PANEL_W * PANEL_H];
+        if p.cols != RAM_W || p.rows != RAM_H {
+            let n = out.len().min(p.gram.len());
+            out[..n].copy_from_slice(&p.gram[..n]);
+            return out;
+        }
+        for py in 0..PANEL_H {
+            let col = 186 - py;
+            for px in 0..PANEL_W {
+                let row = 279 - px;
+                out[py * PANEL_W + px] = p.gram[row * RAM_W + col];
+            }
+        }
+        out
+    }
+
+    fn probe_clock(&mut self, cycle: VirtualCycle, enabled: u64, output: u64, dc_high: bool, data_high: bool) {
+        let cs_low_driven = (enabled & (1u64 << PIN_LCD_CS)) != 0 && (output & (1u64 << PIN_LCD_CS)) == 0;
+        let clk_driven = (enabled & (1u64 << PIN_LCD_SCLK)) != 0;
+        let clk_high = (output & (1u64 << PIN_LCD_SCLK)) != 0;
+        if !cs_low_driven || !clk_driven {
+            if self.probe_selected && self.probe_read_bit >= 0 && self.probe_level {
+                self.probe_level = false;
+                self.edges.push(BoardEdge { cycle, pin: PIN_LCD_MOSI, level: false });
+            }
+            if self.probe_selected && self.probe_read_bit >= 0 {
+                self.release_probe_miso = true;
+            }
+            self.probe_selected = false;
+            return;
+        }
+        if !self.probe_selected {
+            self.probe_selected = true;
+            self.probe_prev_clk = false;
+            self.probe_bits = 0;
+            self.probe_cmd = 0;
+            self.probe_read_bit = -1;
+        }
+        if clk_high && !self.probe_prev_clk {
+            if !dc_high {
+                self.probe_cmd = (self.probe_cmd << 1) | u8::from(data_high);
+                self.probe_bits = self.probe_bits.wrapping_add(1);
+            } else if self.probe_bits == 8 && self.probe_cmd == 0x04 {
+                if self.probe_read_bit < 0 {
+                    self.probe_reads += 1;
+                }
+                self.probe_read_bit += 1;
+                let idx = self.probe_read_bit as usize;
+                if idx < PANEL_ID.len() * 8 {
+                    let bit = (PANEL_ID[idx >> 3] & (0x80 >> (idx & 7))) != 0;
+                    if bit != self.probe_level {
+                        self.probe_level = bit;
+                        self.edges.push(BoardEdge { cycle, pin: PIN_LCD_MOSI, level: bit });
+                    }
+                }
+            }
+        }
+        self.probe_prev_clk = clk_high;
+    }
+}
+
+impl BoardModel for CardputerAdv {
+    fn name(&self) -> &'static str {
+        "cardputer-adv"
+    }
+
+    fn gpio_changes(&mut self, changes: &[(u8, bool)]) {
+        self.gpio_events += changes.len() as u64;
+        for &(pin, level) in changes {
+            if pin == PIN_LCD_DC {
+                self.panel.dc = level;
+            }
+        }
+    }
+
+    fn gpio_output_at(&mut self, cycle: VirtualCycle, changes: &[(u8, bool)], enabled: u64, output: u64) {
+        for &(pin, level) in changes {
+            if pin == PIN_LCD_DC {
+                self.panel.dc = level;
+            }
+        }
+        self.gpio_events += changes.len() as u64;
+        let dc_high = (output & (1u64 << PIN_LCD_DC)) != 0;
+        let data_high = (output & (1u64 << PIN_LCD_MOSI)) != 0;
+        self.probe_clock(cycle, enabled, output, dc_high, data_high);
+    }
+
+    fn spi_tx(&mut self, host: u8, data: &[u8]) {
+        if (host as usize) < 4 { self.spi_bytes[host as usize] += data.len() as u64; }
+        if host == 2 || host == 3 {
+            let before = self.panel.pixels_written;
+            for &b in data {
+                self.panel.byte(b);
+            }
+            if self.panel.pixels_written != before {
+                self.frames += 1;
+            }
+        }
+    }
+
+    fn spi_transfer(&mut self, host: u8, tx: &[u8], rx_len: usize) -> Vec<u8> {
+        self.spi_tx(host, tx);
+        vec![0xff; rx_len]
+    }
+
+    fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> {
+        vec![
+            (0, 0x18, Box::new(Reg8Device::new("es8311", &[(0xfd, 0x83), (0xfe, 0x11)]))),
+            (0, 0x34, Box::new(Tca8418Dev::new(self.tca.clone()))),
+            (0, 0x69, Box::new(Reg8Device::new("bmi270", &[(0x00, 0x24)]))),
+        ]
+    }
+
+    fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
+        Some((PANEL_W as u32, PANEL_H as u32, self.visible_frame(), self.panel.pixels_written))
+    }
+
+    fn display_version(&self) -> u64 {
+        self.panel.pixels_written
+    }
+
+    fn display_frames(&self) -> u64 {
+        self.panel.frames
+    }
+
+    fn gram(&self) -> Option<(Vec<u16>, usize, usize)> {
+        Some((self.panel.gram.clone(), self.panel.cols, self.panel.rows))
+    }
+
+    fn input_levels(&self) -> Vec<(u8, bool)> {
+        let irq = self.tca.lock().unwrap().irq_asserted();
+        vec![
+            (8, true),
+            (9, true),
+            (5, false),
+            (6, false),
+            (PIN_TCA_INT, !irq),
+            (PIN_LCD_MOSI, self.probe_level),
+        ]
+    }
+
+    fn released_inputs(&mut self) -> Vec<u8> {
+        if self.release_probe_miso {
+            self.release_probe_miso = false;
+            vec![PIN_LCD_MOSI]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn take_edges(&mut self) -> Vec<BoardEdge> {
+        std::mem::take(&mut self.edges)
+    }
+
+    fn named_pin(&self, name: &str) -> Option<u8> {
+        match name {
+            "g0" | "btn_g0" | "boot" => Some(0),
+            "tca_int" | "kb_int" => Some(PIN_TCA_INT),
+            _ => None,
+        }
+    }
+
+    fn report(&self) -> String {
+        let p = &self.panel;
+        let tca = self.tca.lock().unwrap();
+        format!(
+            "[emu] cardputer-adv: lcd {} RAMWR, {} pixels, madctl={:#x} inverted={} on={} colmod={:#x}; probe reads {}; gpio events {}; tca reads {} writes {} fifo {}\n",
+            p.frames, p.pixels_written, p.madctl, p.inverted, p.on, p.colmod,
+            self.probe_reads, self.gpio_events,
+            tca.reads, tca.writes, tca.fifo.len()
+        ) + &format!("[emu] spi bytes per host: {:?}\n", self.spi_bytes)
+    }
+}

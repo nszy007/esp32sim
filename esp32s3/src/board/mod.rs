@@ -9,10 +9,12 @@
 //! - `WaveshareAmoled18V2` — ESP32-S3-Touch-AMOLED-1.8 V2
 //! - `WaveshareAmoled175` — ESP32-S3-Touch-AMOLED-1.75
 //! - `StopWatch` — M5Stack StopWatch
+//! - `CardputerAdv` — M5Stack Cardputer-Adv (ESP32-S3FN8, ST7789V2 240x135 + TCA8418 + ES8311)
 //! - `NoBoard` — a bare module: nothing on the pins (any ESP32-S3 firmware, console only)
 pub use esp_soc::board::{Board, BoardEdge, BoardModel, NoBoard, VirtualCycle};
 
 pub mod atech14;
+pub mod cardputer_adv;
 pub mod stopwatch;
 pub mod waveshare_amoled175;
 pub mod waveshare_amoled18;
@@ -20,6 +22,7 @@ pub mod waveshare_cam;
 pub mod waveshare_lcd4b;
 
 pub use atech14::*;
+pub use cardputer_adv::*;
 pub use stopwatch::*;
 pub use waveshare_amoled175::*;
 pub use waveshare_amoled18::*;
@@ -32,6 +35,7 @@ pub fn make_board(name: &str) -> Option<Board> {
         "atech14" | "atech" => Some(Box::new(Atech14::new())),
         "none" | "bare" => Some(Box::new(NoBoard)),
         "stopwatch" | "m5stack-stopwatch" => Some(Box::new(StopWatch::new())),
+        "cardputer-adv" | "cardputeradv" | "cardputer" => Some(Box::new(CardputerAdv::new())),
         "waveshare-cam" | "waveshare" => Some(Box::new(WaveshareCam::new())),
         "waveshare-lcd4b" | "lcd4b" => Some(Box::new(WaveshareLcd4b::new())),
         "waveshare-amoled18-v2" | "amoled18-v2" => Some(Box::new(WaveshareAmoled18V2::new())),
