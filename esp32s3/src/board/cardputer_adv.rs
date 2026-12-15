@@ -246,11 +246,14 @@ impl CardputerAdv {
             out[..n].copy_from_slice(&p.gram[..n]);
             return out;
         }
+        // MADCTL bit 3 (BGR) says the controller is sent BGR565: the host renders RGB565.
+        let bgr = p.madctl & 0x08 != 0;
         for py in 0..PANEL_H {
             let col = 186 - py;
             for px in 0..PANEL_W {
                 let row = 279 - px;
-                out[py * PANEL_W + px] = p.gram[row * RAM_W + col];
+                let c = p.gram[row * RAM_W + col];
+                out[py * PANEL_W + px] = if bgr { ((c & 0x1F) << 11) | (c & 0x07E0) | (c >> 11) } else { c };
             }
         }
         out

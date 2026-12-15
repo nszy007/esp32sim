@@ -258,16 +258,24 @@ impl SocBus {
             }
             let (buffer, next, eof) = (descriptor.buf, descriptor.next, descriptor.eof);
             let remaining = length.saturating_sub(current.buf_pos) as usize;
-            if remaining != 0 {
-                let count = remaining.min(wanted - payload.len());
+            let count = remaining.min(wanted - payload.len());
+            if count != 0 {
                 let address = buffer.wrapping_add(current.buf_pos);
                 self.append_mapped_bytes(address, count, &mut payload).map_err(|(address, fault)| DmaDescriptorFault::BufferRead {
                     descriptor: current.desc,
                     address,
                     fault,
                 })?;
-                channel.buf_pos += remaining as u32;                     // GDMA drains the descriptor
             }
+            if count < remaining {
+                // The SPI data phase (MS_DLEN) ended inside this descriptor. Hardware leaves the
+                // GDMA channel on it, with only the bytes actually read consumed: the next SPI
+                // transaction resumes at this offset in the same descriptor (LovyanGFX sends a
+                // 240x135 RGB565 frame as two DMA transfers over one descriptor chain).
+                channel.buf_pos = current.buf_pos + count as u32;
+                break;
+            }
+            channel.buf_pos += remaining as u32;                     // GDMA drains the descriptor
             if channel.conf0 & (1 << 2) != 0 {
                 let writable = current.desc.checked_add(4).is_some_and(|end| {
                     self.lookup(current.desc).is_some_and(|entry| entry.writable != 0 && end <= entry.hi)

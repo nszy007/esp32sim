@@ -156,6 +156,10 @@ pub extern "C" fn esp32sim_a_new(flash_mb: u32, psram_mb: u32) -> *mut Emu {
         m.bus.periph.i2c[0].log = true;
         m.bus.periph.i2c[1].log = true;
     }
+    if std::env::var_os("ESP32SIM_SPI_LOG").is_some() {
+        m.bus.periph.spi2.log = true;
+        m.bus.periph.spi3.log = true;
+    }
     Box::into_raw(Box::new(Emu {
         m,
         booted: false,
