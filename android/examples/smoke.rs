@@ -67,7 +67,7 @@ fn main() {
     }
     keys.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
 
-    let emu = unsafe { esp32sim_a_new(8, 0) };
+    let emu = esp32sim_a_new(8, 0);
     assert!(!emu.is_null(), "esp32sim_a_new failed");
     let r = unsafe { esp32sim_a_load(emu, 0, rom.as_ptr(), rom.len()) };
     assert_eq!(r, 0, "load rom");
