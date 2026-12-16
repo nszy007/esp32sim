@@ -105,6 +105,12 @@ impl Tca8418State {
     }
 }
 
+impl Default for Tca8418State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct Tca8418Dev {
     state: Arc<Mutex<Tca8418State>>,
 }

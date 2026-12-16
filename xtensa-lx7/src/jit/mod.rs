@@ -168,7 +168,10 @@ mod native {
             unsafe {
                 if self.exec != self.base { munmap(self.exec as *mut c_void, self.size); }
                 munmap(self.base as *mut c_void, self.size);
+                #[cfg(target_os = "android")]
                 if self.fd >= 0 { close(self.fd); }
+                #[cfg(not(target_os = "android"))]
+                let _ = self.fd;
             }
         }
     }
