@@ -242,8 +242,16 @@ impl CardputerAdv {
 
     /// The 240 x 135 glass view of the controller GRAM. The firmware addresses the ST7789V2
     /// with M5GFX's panel offsets (40 / 53) inside the 240 x 320 RAM and MADCTL 0xff rotates
-    /// it; DcsPanel already applied MADCTL to the RAM address, so the visible glass pixel
-    /// (px, py) lives at RAM row (279 - px), column (186 - py).
+    /// it; DcsPanel already applied MADCTL MV/MX/MY to the RAM address, so with ML=1 / MH=1
+    /// (the M5GFX configuration) the visible glass pixel (px, py) lives at RAM row
+    /// (279 - px), column (186 - py).
+    ///
+    /// ML (0x10, line address order) and MH (0x04, display data latch order) select the
+    /// panel's own scan direction; they do not change the write address like MV/MX/MY do,
+    /// but they flip what the glass shows along the row / column axis. Other firmwares use
+    /// e.g. MADCTL 0x6c (MY=0, ML=0 instead of both 1): the dropped MY mirrors the write
+    /// address and the dropped ML mirrors the scan back, so both axes stay upright. Apply
+    /// ML/MH here relative to that baseline so such firmwares show upright too.
     pub fn visible_frame(&self) -> Vec<u16> {
         let p = &self.panel;
         let mut out = vec![0u16; PANEL_W * PANEL_H];
@@ -255,10 +263,14 @@ impl CardputerAdv {
         // The panel RAM word is handed to the host as sent (the Cardputer-Adv firmware's own
         // palette: orange lines/text). Do not apply the MADCTL BGR swap here: that produced the
         // wrong (blue) theme compared with the real firmware look.
+        let flip_row = p.madctl & 0x10 == 0; // ML=0: scan the other way along the RAM rows
+        let flip_col = p.madctl & 0x04 == 0; // MH=0: scan the other way along the RAM columns
         for py in 0..PANEL_H {
             let col = 186 - py;
+            let col = if flip_col { RAM_W - 1 - col } else { col };
             for px in 0..PANEL_W {
                 let row = 279 - px;
+                let row = if flip_row { RAM_H - 1 - row } else { row };
                 out[py * PANEL_W + px] = p.gram[row * RAM_W + col];
             }
         }
@@ -429,5 +441,52 @@ impl BoardModel for CardputerAdv {
             self.probe_reads, self.gpio_events,
             tca.reads, tca.writes, tca.fifo.len()
         ) + &format!("[emu] spi bytes per host: {:?}\n", self.spi_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(panel: &mut DcsPanel, c: u8, args: &[u8]) {
+        panel.dc = false;
+        panel.byte(c);
+        panel.dc = true;
+        for &b in args {
+            panel.byte(b);
+        }
+    }
+
+    /// The same M5GFX host frame (offsets 40/53, 240x135, x fastest) written with MADCTL 0xff
+    /// (OnlineFM: MY=MX=MV=ML=1) and MADCTL 0x6c (MX=MV=MH|RGB only, MY=ML=0) must produce the
+    /// same upright glass picture: 0x6c drops the write-side MY mirror but also flips ML scan.
+    fn fill_host_frame(madctl: u8) -> Vec<u16> {
+        let mut b = CardputerAdv::new();
+        cmd(&mut b.panel, 0x36, &[madctl]);
+        cmd(&mut b.panel, 0x2a, &[0x00, 0x28, 0x01, 0x17]); // 40..279
+        cmd(&mut b.panel, 0x2b, &[0x00, 0x35, 0x00, 0xbb]); // 53..187
+        cmd(&mut b.panel, 0x2c, &[]);
+        for y in 0..135u16 {
+            for x in 0..240u16 {
+                // high byte tags the host x, low byte tags the host y (XOR 0x55 keeps it visible)
+                b.panel.byte(x as u8);
+                b.panel.byte((y as u8) ^ 0x55);
+            }
+        }
+        b.visible_frame()
+    }
+
+    #[test]
+    fn madctl_0x6c_and_0xff_show_the_same_upright_frame() {
+        let a = fill_host_frame(0xff);
+        let b = fill_host_frame(0x6c);
+        assert_eq!(a, b);
+        // And the picture is actually upright: glass (px, py) carries host pixel (px, py).
+        for py in 0..135usize {
+            for px in 0..240usize {
+                let expect = u16::from_be_bytes([px as u8, (py as u8) ^ 0x55]);
+                assert_eq!(a[py * 240 + px], expect, "pixel ({px},{py})");
+            }
+        }
     }
 }
