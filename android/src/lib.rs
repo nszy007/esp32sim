@@ -341,6 +341,36 @@ pub unsafe extern "C" fn esp32sim_a_g0(e: *mut Emu, pressed: u32) {
     *e.m.bus.irq_dirty() = true;
 }
 
+
+/// Set the scheduler quantum (64..=4096, a multiple of 64) before boot. Larger quanta tick the
+/// shared peripherals less often, which speeds up the interpreter on hosts without a JIT.
+///
+/// # Safety
+/// `e` must be live and exclusively borrowed.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_a_set_quantum(e: *mut Emu, instructions: u32) -> u32 {
+    let e = unsafe { &mut *e };
+    if !(64..=4096).contains(&instructions) || instructions % 64 != 0 {
+        return 1;
+    }
+    e.m.quantum = u64::from(instructions);
+    0
+}
+
+/// EX177 both-busy round batching (1 = off, bit-exact with the per-round schedule).
+///
+/// # Safety
+/// `e` must be live and exclusively borrowed.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_a_set_round_batch(e: *mut Emu, rounds: u32) -> u32 {
+    let e = unsafe { &mut *e };
+    if rounds == 0 || rounds > 4096 {
+        return 1;
+    }
+    e.m.bb_max = u64::from(rounds);
+    0
+}
+
 /// Bytes typed into the console (USB-Serial/JTAG -> UART0).
 ///
 /// # Safety

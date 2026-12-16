@@ -1,0 +1,44 @@
+name: Windows Desktop Simulator
+
+on:
+  push:
+    branches:
+      - cardputer-adv
+    paths:
+      - "desktop/**"
+      - "android/src/**"
+      - "esp32s3/**"
+      - "esp-soc/**"
+      - "esp-periph/**"
+      - "xtensa-lx7/**"
+      - "emu-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/desktop-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build CardputerAdvSim.exe
+        run: cargo build --release -p cardputer-adv-desktop
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/CardputerAdvSim.exe dist/CardputerAdvSim.exe
+          Copy-Item desktop/README.md dist/README.md
+          Compress-Archive -Path dist/* -DestinationPath CardputerAdvSim-windows-x64.zip
+
+      - name: Upload Windows desktop simulator
+        uses: actions/upload-artifact@v4
+        with:
+          name: CardputerAdvSim-windows-x64
+          path: CardputerAdvSim-windows-x64.zip

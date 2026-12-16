@@ -1,0 +1,96 @@
+# CardputerAdv Windows 桌面模拟器（Rust 原生版）
+
+纯 Rust 桌面工作台：`egui/eframe` 原生窗口 + `esp32sim` 原生 ESP32-S3 内核（同一套
+`esp32sim-android` 主机接口，桌面版直接编译成单个 exe）。
+界面参照 Android 版 CardputerAdv 模拟器：真实整机外观照片、实时 240×135 屏幕、4×14 可点击键盘、
+顶边物理 PWR / RST / G0(BTN0) 按键，以及「烧录台 / 串口 UART0 / 外设总线」三页调试台。
+
+## 运行
+
+- 双击 `CardputerAdvSim.exe`（或 `run.bat`）。
+- 命令行可选参数（也用于自动化截图/自检）：
+
+  ```
+  CardputerAdvSim.exe [--shot out.png --after 8] [--keys "16:click:2:13:150;24:key:L:130"]
+                      [--tab flasher|serial|hardware] [--enlarged] [--no-drawer] [--duration 30]
+  ```
+
+  `--keys` 按秒执行输入：`秒:click:行:列[:按住ms]` 点击虚拟键盘；`秒:key:键名[:按住ms]` 模拟电脑键盘
+  （键名如 `L`、`Enter`、`ArrowDown`、`Escape`、`1` 等）。
+
+单文件 exe（约 11 MB），ROM、OnlineFM 出厂固件、整机照片与键盘照片全部内嵌，无需额外资源目录。
+
+## 界面与操作
+
+### 整机与键盘
+
+| 区域 | 说明 |
+| --- | --- |
+| 顶栏 | `CARDPUTER-ADV SIM` 版本徽标、当前固件名、运行状态/仿真速度/仿真时钟、`收起调台`、`全屏` |
+| 顶边物理键 | `● PWR` 电源开关（断电/上电并重启固件）、`RST` 硬件复位、`G0` 按住 = GPIO0 侧键（BTN0）；右侧 `S3` 收发指示灯与 `放大屏幕 / 整机外观` 切换 |
+| 整机外观 | 真实 Cardputer-Adv 正面照片：屏幕窗口内嵌实时 240×135 ST7789V2 画面（支持背光 PWM 与扫描线质感），STAMP S3A 橙色按钮 = BTN0 热点，4×14 黑胶键盘带按压/锁定高亮 |
+| 放大屏幕 | 大号 240×135 屏幕 + 实体键盘照片，点击屏幕切回整机外观 |
+| 鼠标点击虚拟键盘 | 普通键按住即按下、松开即松开；`Fn` `Aa` `CTRL` `OPT` `ALT` 点一下进入**粘滞锁定**（亮框），再点目标键即发送「修饰键+目标键」组合并自动解除锁定 |
+| 电脑键盘 | 按实体位置映射：字母/数字/标点/`Tab`/`Enter`/`Space`/`Backspace`/`Shift`/`Ctrl`/`Alt` 直接输入；`Esc`→Fn+\`、`F1–F12`→Fn+数字、`Del`→Fn+Bkspc、方向键→Fn+`;` `,` `.` `/` |
+| 快捷条 | `◀ ▲ ▼ ▶` 方向键（Fn+方向键自动组合）；右侧 `烧录 / 串口 / 外设` 三个页签按钮（再点当前页可收起调台） |
+
+### 烧录台
+
+- **内置出厂固件**：OnlineFM 电台固件（完整 8 MB 合并 Flash 镜像，上电即可联网播放）。
+- **导入 .bin 并烧录**：选择 ESP32-S3 固件 `.bin`：
+  - 单应用镜像（ESP-IDF / Arduino / PlatformIO，0xE9 头且 app_desc 标识在内）：自动套用官方 Bootloader
+    （按 app 头修正 SPI 模式/频率/Flash 容量并重算 SHA-256）与动态 MD5 校验分区表，合成可启动完整镜像；
+  - 已合并的整包 Flash 镜像：原样直接加载；
+  - 非 ESP32-S3 芯片镜像：仅解析预览。
+- 选项：`0x10000` / `0x0000` 偏移芯片；烧录时显示分阶段进度条并回写串口日志。
+- **BIN 解析卡**：项目名、`0xE9 VALID`/`RAW BIN`、芯片/SPI/Flash、入口地址、段数、SDK、SHA256 摘要、能力特征（ST7789V2 TFT / Wi-Fi / ES8311 Audio / BLE / SD 等）。
+- **固件槽列表**：出厂固件（内嵌）+ 已导入用户固件（持久化在 `%APPDATA%\CardputerAdvSim\firmware\`，可删除），`烧录并运行 / 重新烧录启动`，运行中固件绿框 `RUNNING`。
+
+### 串口 UART0
+
+- `UART0 · 115200 8N1 · USB-CDC` 实时日志控制台，按内容分类着色（ROM / BOOT / INFO / NET / AUDIO / TX / WARN / ERR），自动滚动到底部。
+- 快捷指令：`help` `info` `wifi` `ping 1.1.1.1` `http httpbin.org/get` `tone 523` `reboot`（以 `\r\n` 写入客机串口输入）。
+- 底部可输入任意指令回车发送，右上角 `清空`。
+
+### 外设总线
+
+- **ST7789V2 显示屏**：背光 PWM 滑块（40–255，调宿主绘制亮度）、LCD 像素扫描线开关。
+- **ES8311 音频**：输出增益滑块（0–100%，作用于宿主播放增益）、音频路由（NS4150B 扬声器 / 3.5mm 耳机孔）、合成波形（SQR/SIN/TRI/SAW）、物理按键音开关（宿主合成 10 ms 键击声）；麦克风源（MEMS 真实麦克风 / 内置信号发生器，桌面版不做实体采集，仅固件寄存器模型）。
+- **Wi-Fi 热点与 NAT**：`Cardputer-WiFi` 开放热点，NAT 直接使用宿主机真实网络（TCP/UDP/DNS 走系统 socket 与 getaddrinfo）；开关切换会重启当前固件生效。
+- **虚拟 microSD 卡**：卡槽开关（桌面版为板级寄存器模型，不挂载持久 FAT16 镜像）。
+- **应用版本与构建信息**。
+
+## 实现说明
+
+- **内核**：`esp32sim` 的 `cardputer-adv` 板级模型（ST7789V2 on GP-SPI、TCA8418+74HC138 矩阵键盘、ES8311/I2S1 48 kHz、ESP32-S3）。桌面版通过 `esp32sim-android` crate 的主机接口直接驱动；x86-64 无原生块 JIT，使用解释器 + 量子调度调优（`set_quantum(4096)` + `round_batch(256)`），实测可维持约 1× 实时。
+- **仿真线程**：独立线程按墙钟节拍调用 `esp32sim_a_run`，通过通道接收按键/G0/串口/启停/复位命令，共享帧缓冲、日志与状态给界面线程。
+- **显示**：ESP32 输出的 240×135 RGB565 帧转成纹理，按 Android 版标定比例叠进整机照片的玻璃窗口；键盘热区按照片坐标覆盖。
+- **音频**：I2S PCM 进入 0.5 s 环形缓冲，经 `cpal` 输出到默认 Windows 音频设备（48 kHz，最近邻重采样到设备采样率，内置 0.5 s 缓冲上限）。
+- **照片/图标**：来自 Android 工程 `res/drawable-nodpi/cardputer_adv_photo.webp`、`keybed.webp` 与启动图标，转 PNG/JPG 后内嵌。
+
+## 目录结构
+
+```
+_esp32sim/desktop/
+├─ Cargo.toml
+├─ src/
+│  ├─ main.rs       egui/eframe 界面：顶栏、物理键、整机/放大视图、键盘输入、三页调试台
+│  ├─ emu.rs        仿真线程 + esp32sim 主机接口封装（帧/音频/串口/日志/命令）
+│  ├─ audio.rs      cpal 输出与键击音合成
+│  └─ firmware.rs   .bin 解析、Flash 镜像重建、固件槽持久化
+└─ assets/
+   ├─ cardputer_adv_photo.png / cardputer_adv_keybed.png
+   ├─ icon.jpg
+   ├─ rom.elf               ESP32-S3 rev0 mask ROM
+   └─ factory_flash.bin     出厂 OnlineFM 合并 Flash 镜像
+```
+
+## 构建
+
+```powershell
+cd _esp32sim
+cargo build --release -p cardputer-adv-desktop
+# 产物: target/release/CardputerAdvSim.exe
+```
+
+依赖：Rust 稳定版 MSVC 工具链（Windows 链接器）。首次构建会拉取 eframe/egui、cpal、rfd、image、sha2、md-5 等 crate。
