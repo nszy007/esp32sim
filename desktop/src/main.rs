@@ -8,6 +8,7 @@
 mod audio;
 mod emu;
 mod firmware;
+mod serial_net;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -178,6 +179,8 @@ struct App {
 
     // serial tab
     uart_input: String,
+    /// Loopback TCP log bridge (`--serial-tcp <port>`), when enabled.
+    serial_net: Option<serial_net::SerialTcpServer>,
 
     // misc
     toast: Option<(String, Instant)>,
@@ -201,10 +204,17 @@ struct CliArgs {
     enlarged: bool,
     no_drawer: bool,
     size: Option<(f32, f32)>,
+    /// `--bin <path>`: boot this firmware file directly (temporary slot, not persisted).
+    bin: Option<String>,
+    /// `--serial-tcp <port>`: broadcast the UART0 console over 127.0.0.1:<port>.
+    serial_tcp: Option<u16>,
 }
 
 fn parse_args() -> CliArgs {
-    let mut args = CliArgs { shot: None, after: 6.0, keys: None, duration: None, tab: None, enlarged: false, no_drawer: false, size: None };
+    let mut args = CliArgs {
+        shot: None, after: 6.0, keys: None, duration: None, tab: None, enlarged: false, no_drawer: false,
+        size: None, bin: None, serial_tcp: None,
+    };
     let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < argv.len() {
@@ -242,6 +252,17 @@ fn parse_args() -> CliArgs {
                     if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
                         args.size = Some((w, h));
                     }
+                }
+                i += 2;
+            }
+            "--bin" if i + 1 < argv.len() => {
+                args.bin = Some(argv[i + 1].clone());
+                i += 2;
+            }
+            "--serial-tcp" if i + 1 < argv.len() => {
+                match argv[i + 1].parse::<u16>() {
+                    Ok(port) if port > 0 => args.serial_tcp = Some(port),
+                    _ => eprintln!("[args] --serial-tcp 需要 1..65535 的端口号，收到: {}", argv[i + 1]),
                 }
                 i += 2;
             }
@@ -376,6 +397,32 @@ impl App {
         let mut slots = vec![FirmwareSlot::factory()];
         slots.extend(firmware::load_user_slots());
 
+        // Optional `--bin <path>`: an in-memory runtime slot on top of the persisted library.
+        let mut startup_notes: Vec<(Level, String)> = Vec::new();
+        let mut runtime_slot: Option<usize> = None;
+        if let Some(path) = &args.bin {
+            match firmware::load_runtime_bin(std::path::Path::new(path)) {
+                Ok(slot) => {
+                    startup_notes.push((Level::Info, format!("--bin {} -> {}", slot.file_name, slot.display_name)));
+                    slots.push(slot);
+                    runtime_slot = Some(slots.len() - 1);
+                }
+                Err(e) => startup_notes.push((Level::Err, format!("--bin 加载失败 ({path}): {e}"))),
+            }
+        }
+
+        // Optional `--serial-tcp <port>`: line-oriented loopback TCP bridge for the serial console.
+        let (serial_net, serial_note) = match args.serial_tcp {
+            Some(port) => match serial_net::SerialTcpServer::start(port) {
+                Ok(server) => {
+                    let note = format!("串口 TCP 日志服务已监听 {}（按行输出，客户端可发送 UART 指令）", server.local_addr());
+                    (Some(server), Some((Level::Info, note)))
+                }
+                Err(e) => (None, Some((Level::Err, format!("--serial-tcp 启动失败: {e}")))),
+            },
+            None => (None, None),
+        };
+
         let t0 = Instant::now();
         let mut script = Vec::new();
         if let Some(keys) = &args.keys {
@@ -444,6 +491,7 @@ impl App {
             host_down: HashMap::new(),
             mods_down: [false; 3],
             uart_input: String::new(),
+            serial_net,
             toast: None,
             script,
             shot_path,
@@ -463,8 +511,19 @@ impl App {
             app.drawer_open = false;
         }
         app.update_gain();
-        // Auto-boot the built-in factory firmware on start (like the Android app).
-        app.flash_and_run(0);
+        // Surface CLI / runtime-slot notices in the serial log (and to TCP listeners).
+        let mut first_error: Option<String> = None;
+        for (level, text) in startup_notes.into_iter().chain(serial_note) {
+            if level == Level::Err && first_error.is_none() {
+                first_error = Some(text.clone());
+            }
+            app.push_local_log(level, text);
+        }
+        // Boot `--bin` when given, otherwise the built-in factory firmware (like the Android app).
+        app.flash_and_run(runtime_slot.unwrap_or(0));
+        if let Some(msg) = first_error {
+            app.toast(msg);
+        }
         app
     }
 
@@ -482,9 +541,24 @@ impl App {
     }
 
     fn push_local_log(&mut self, level: Level, text: impl Into<String>) {
-        self.logs.push(emu::LogLine { level, text: text.into() });
+        let text = text.into();
+        if let Some(net) = &self.serial_net {
+            net.publish(&text);
+        }
+        self.logs.push(emu::LogLine { level, text });
         if self.logs.len() > 3000 {
             self.logs.drain(..500);
+        }
+    }
+
+    /// Inject lines received from TCP serial clients into UART0 (same path as the send box).
+    fn pump_serial_net(&mut self) {
+        loop {
+            let line = self.serial_net.as_ref().and_then(|n| n.try_recv_input());
+            match line {
+                Some(line) => self.send_uart_command(&line),
+                None => break,
+            }
         }
     }
 
@@ -616,7 +690,7 @@ impl App {
     }
 
     fn delete_slot(&mut self, idx: usize) {
-        if idx == 0 || idx >= self.slots.len() || self.slots[idx].is_built_in {
+        if idx == 0 || idx >= self.slots.len() || self.slots[idx].is_built_in || self.slots[idx].runtime_only {
             return;
         }
         let slot = self.slots.remove(idx);
@@ -841,6 +915,7 @@ impl App {
 
     fn sync_shared(&mut self, ctx: &egui::Context) {
         let mut new_frame = false;
+        let mut new_logs: Vec<emu::LogLine> = Vec::new();
         {
             let sh: std::sync::MutexGuard<Shared> = self.emu.shared.lock().unwrap();
             self.power_state = sh.power;
@@ -867,14 +942,20 @@ impl App {
             }
             let start = (self.next_log_seq - base) as usize;
             if start < sh.logs.len() {
-                for line in &sh.logs[start..] {
-                    self.logs.push(line.clone());
-                }
-                if self.logs.len() > 3000 {
-                    let drop = self.logs.len() - 2500;
-                    self.logs.drain(..drop);
-                }
+                new_logs.extend(sh.logs[start..].iter().cloned());
                 self.next_log_seq = base + len;
+            }
+        }
+        if !new_logs.is_empty() {
+            for line in new_logs {
+                if let Some(net) = &self.serial_net {
+                    net.publish(&line.text);
+                }
+                self.logs.push(line);
+            }
+            if self.logs.len() > 3000 {
+                let drop = self.logs.len() - 2500;
+                self.logs.drain(..drop);
             }
         }
         if new_frame {
@@ -898,6 +979,7 @@ impl App {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        self.pump_serial_net();
         let now = Instant::now();
         // Flash job timeline (~0.9 s staged progress banner, then boot)
         if let Some(job) = &self.flash_job {
@@ -1522,11 +1604,12 @@ impl App {
                 }
 
                 ui.add_space(8.0);
-                let user_count = self.slots.iter().filter(|s| !s.is_built_in).count();
-                let hint = if user_count > 0 {
-                    format!("虚拟 SPI Flash 固件库（已导入 {user_count} 个自定义 .bin + 1 个出厂固件）")
-                } else {
-                    "点击上方「导入 .bin 并烧录」刷入您的固件（内置 1 个出厂测试固件）".to_string()
+                let user_count = self.slots.iter().filter(|s| !s.is_built_in && !s.runtime_only).count();
+                let runtime_count = self.slots.iter().filter(|s| s.runtime_only).count();
+                let hint = match (user_count, runtime_count) {
+                    (0, 0) => "点击上方「导入 .bin 并烧录」刷入您的固件（内置 1 个出厂测试固件）".to_string(),
+                    (u, 0) => format!("虚拟 SPI Flash 固件库（已导入 {u} 个自定义 .bin + 1 个出厂固件）"),
+                    (u, r) => format!("虚拟 SPI Flash 固件库（已导入 {u} 个自定义 .bin + 1 个出厂固件 + {r} 个命令行 --bin 临时固件）"),
                 };
                 ui.label(RichText::new(hint).size(11.0).color(C_MUTED));
                 ui.add_space(2.0);
@@ -1549,6 +1632,8 @@ impl App {
                                     ui.label(RichText::new(&slot.display_name).size(12.5).strong().color(C_WHITE));
                                     if is_running {
                                         ui.label(RichText::new("RUNNING").size(9.5).monospace().color(C_GREEN));
+                                    } else if slot.runtime_only {
+                                        ui.label(RichText::new("CLI BIN").size(9.5).monospace().color(C_AMBER));
                                     } else if !slot.is_built_in {
                                         ui.label(RichText::new("USER .BIN").size(9.5).monospace().color(C_CYAN));
                                     }
@@ -1564,7 +1649,7 @@ impl App {
                                     .color(C_MUTED),
                                 );
                             });
-                            if !slot.is_built_in {
+                            if !slot.is_built_in && !slot.runtime_only {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add(egui::Button::new(RichText::new("删除").size(10.5).color(C_RED)).fill(Color32::TRANSPARENT))
@@ -1643,6 +1728,15 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(RichText::new("清空").size(11.0)).clicked() {
                         clear = true;
+                    }
+                    if let Some(net) = &self.serial_net {
+                        let addr = net.local_addr();
+                        ui.label(
+                            RichText::new(format!("TCP {addr} · {} 客户端", net.client_count()))
+                                .size(10.0)
+                                .monospace()
+                                .color(C_GREEN),
+                        );
                     }
                 });
             });

@@ -16,13 +16,58 @@
 - 命令行可选参数（也用于自动化截图/自检）：
 
   ```
-  CardputerAdvSim.exe [--size 1280x860] [--shot out.png --after 8]
+  CardputerAdvSim.exe [--bin "D:\\fw\\my_firmware.bin"] [--serial-tcp 5299]
+                      [--size 1280x860] [--shot out.png --after 8]
                       [--keys "16:click:2:13:150;24:key:L:130"]
                       [--tab flasher|serial|hardware] [--enlarged] [--no-drawer] [--duration 30]
   ```
 
   `--keys` 按秒执行输入：`秒:click:行:列[:按住ms]` 点击虚拟键盘；`秒:key:键名[:按住ms]` 模拟电脑键盘
   （键名如 `L`、`Enter`、`ArrowDown`、`Escape`、`1` 等）；`--size` 指定初始窗口逻辑尺寸。
+
+### 启动参数：直接启动指定 `.bin`
+
+`--bin <路径>` 在启动时读取该 `.bin` 并作为**临时固件槽**加载、自动烧录启动（UART0 日志会打印
+`--bin ... -> ...` 一行）：
+
+- 不复制、不写入 `%APPDATA%\CardputerAdvSim\firmware\`，也不改 `slots.txt`，关掉程序即消失；
+- 固件槽列表末尾显示它，带 `CLI BIN` 标记、不可删除；`PWR / RST / 重新烧录启动` 仍可反复重启它；
+- 与界面手动「导入 .bin 并烧录」走同一套解析/重建流程（单应用镜像自动补 Bootloader 与分区表）；
+- 路径读取/校验失败时在串口日志与弹窗提示，并回退启动内置 OnlineFM 出厂固件。
+
+例：`CardputerAdvSim.exe --bin "C:\Users\me\Desktop\cardputer-calc-adv.bin"`
+
+### 串口日志监听/调试：`--serial-tcp <端口>`
+
+`--serial-tcp <端口>` 在 `127.0.0.1:<端口>` 开一个仅本机可连（不监听外部网卡）的按行 TCP 桥：
+
+- **监听输出**：串口页显示的每一行日志（UART0 输出、ROM/Boot、`[TX]` 指令、Wi-Fi/NAT/音频等）
+  去掉 UI 的 `[TAG]` 前缀后原样广播给所有已连接客户端，按 UTF-8 文本、`\n` 换行（`\r` 已去除）；
+  新连接只收后续新产生的行，不重放历史。
+- **反向注入**：客户端发送以 `\n` 或 `\r\n` 结尾的一行文本，等同于在界面「串口 UART0」底部输入框点发送
+  （追加 `\r\n` 写入客机 UART0，并在日志里回显 `> 指令`）；空行忽略，超过 4 KB 的长行被丢弃直到下一个换行。
+- 多客户端并行；慢客户端积压超过 512 KB 时按整行丢弃最旧日志，不阻塞其他客户端与界面。
+- 串口页标题右侧会显示 `TCP 127.0.0.1:<端口> · N 客户端`；端口监听失败会在串口日志与弹窗报错，界面照常运行。
+
+Python 监听 + 注入示例：
+
+```python
+import socket
+s = socket.create_connection(("127.0.0.1", 5299))
+s.sendall(b"help\n")                       # 作为 UART0 输入发送
+for line in s.makefile(encoding="utf-8", errors="replace"):
+    print(line, end="")                    # 实时串口日志
+```
+
+命令行监听示例（Windows PowerShell 或 Linux/macOS 下用 `nc 127.0.0.1 5299` 等任意 TCP 客户端均可）：
+
+```powershell
+$c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', 5299)
+$r = [System.IO.StreamReader]::new($c.GetStream())
+while (($line = $r.ReadLine()) -ne $null) { Write-Host $line }
+```
+
+示例：`CardputerAdvSim.exe --bin my_firmware.bin --serial-tcp 5299`
 
 单文件 exe（约 11 MB），ROM、OnlineFM 出厂固件、整机照片、键盘照片与图标全部内嵌，无需额外资源目录。
 
@@ -42,7 +87,7 @@
 
 ### 烧录台
 
-- **内置出厂固件**：OnlineFM 电台固件（完整 8 MB 合并 Flash 镜像，上电即可联网播放）。
+- **内置出厂固件**：OnlineFM 电台固件（完整 8 MB 合并 Flash 镜像，上电即可联网播放）；带 `--bin` 启动时改为直接烧录该临时固件（列表标记 `CLI BIN`）。
 - **导入 .bin 并烧录**：选择 ESP32-S3 固件 `.bin`：
   - 单应用镜像（ESP-IDF / Arduino / PlatformIO，0xE9 头且 app_desc 标识在内）：自动套用官方 Bootloader
     （按 app 头修正 SPI 模式/频率/Flash 容量并重算 SHA-256）与动态 MD5 校验分区表，合成可启动完整镜像；
@@ -50,11 +95,11 @@
   - 非 ESP32-S3 芯片镜像：仅解析预览。
 - 选项：`0x10000` / `0x0000` 偏移芯片；烧录时显示分阶段进度条并回写串口日志。
 - **BIN 解析卡**：项目名、`0xE9 VALID`/`RAW BIN`、芯片/SPI/Flash、入口地址、段数、SDK、SHA256 摘要、能力特征（ST7789V2 TFT / Wi-Fi / ES8311 Audio / BLE / SD 等）。
-- **固件槽列表**：出厂固件（内嵌）+ 已导入用户固件（持久化在 `%APPDATA%\CardputerAdvSim\firmware\`，可删除），`烧录并运行 / 重新烧录启动`，运行中固件绿框 `RUNNING`。
+- **固件槽列表**：出厂固件（内嵌）+ 已导入用户固件（持久化在 `%APPDATA%\CardputerAdvSim\firmware\`，可删除）+ `--bin` 临时固件（不落盘，不可删），`烧录并运行 / 重新烧录启动`，运行中固件绿框 `RUNNING`。
 
 ### 串口 UART0
 
-- `UART0 · 115200 8N1 · USB-CDC` 实时日志控制台，按内容分类着色（ROM / BOOT / INFO / NET / AUDIO / TX / WARN / ERR），自动滚动到底部。
+- `UART0 · 115200 8N1 · USB-CDC` 实时日志控制台，按内容分类着色（ROM / BOOT / INFO / NET / AUDIO / TX / WARN / ERR），自动滚动到底部；启用 `--serial-tcp` 时右侧显示 TCP 监听地址与客户端数。
 - 快捷指令：`help` `info` `wifi` `ping 1.1.1.1` `http httpbin.org/get` `tone 523` `reboot`（以 `\r\n` 写入客机串口输入）。
 - 底部可输入任意指令回车发送，右上角 `清空`。
 
@@ -87,6 +132,7 @@ _esp32sim/desktop/
 │  ├─ main.rs       egui/eframe 界面：自适应布局、顶栏、物理键、整机/放大视图、键盘输入、三页调试台
 │  ├─ emu.rs        仿真线程 + esp32sim 主机接口封装（帧/音频/串口/日志/命令）
 │  ├─ audio.rs      cpal 输出与键击音合成
+│  ├─ serial_net.rs 串口日志本机 TCP 桥（多客户端广播 + 回注 UART0）
 │  └─ firmware.rs   .bin 解析、Flash 镜像重建、固件槽持久化
 └─ assets/
    ├─ cardputer_adv_photo.png / cardputer_adv_keybed.png
@@ -98,10 +144,13 @@ _esp32sim/desktop/
 ## 构建
 
 ```powershell
-cd _esp32sim
-cargo build --release -p cardputer-adv-desktop
-# 产物: target/release/CardputerAdvSim.exe
+cd _esp32sim\desktop
+cargo build --release
+# 产物: desktop\target\release\CardputerAdvSim.exe
 ```
+
+桌面工程是独立包（`desktop/Cargo.toml`，不在主 workspace 内），这样 Linux 下的 esp32sim 主 CI 不需要
+GUI/音频开发库。
 
 依赖：Rust 稳定版 MSVC 工具链 + Windows SDK（`rc.exe` 用于嵌入图标/版本信息；可用环境变量 `RC` 显式指定）。
 首次构建会拉取 eframe/egui、cpal、rfd、image、sha2、md-5 等 crate。

@@ -58,6 +58,9 @@ pub struct FirmwareSlot {
     pub file_name: String,
     pub description: String,
     pub is_built_in: bool,
+    /// Loaded for this run only from `--bin <path>`: shown in the library but never persisted
+    /// and not deletable.
+    pub runtime_only: bool,
     pub offset_hex: String,
     pub source_bytes: Vec<u8>,
     pub flash: Arc<Vec<u8>>,
@@ -511,6 +514,7 @@ impl FirmwareSlot {
             file_name,
             description,
             is_built_in,
+            runtime_only: false,
             offset_hex,
             source_bytes: bytes,
             flash: Arc::new(prepared.flash),
@@ -528,6 +532,28 @@ impl FirmwareSlot {
             true,
         )
     }
+}
+
+/// Build an in-memory slot for `--bin <path>` without touching the persisted firmware library.
+pub fn load_runtime_bin(path: &std::path::Path) -> Result<FirmwareSlot, String> {
+    let bytes = fs::read(path).map_err(|e| format!("读取失败: {e}"))?;
+    if bytes.is_empty() {
+        return Err("文件内容为空".into());
+    }
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("镜像超过 16MB 虚拟 Flash 上限".into());
+    }
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "firmware.bin".into());
+    let stem = file_name.trim_end_matches(".bin").trim_end_matches(".BIN").to_string();
+    let mut slot = FirmwareSlot::make(String::new(), stem.clone(), file_name, bytes, false);
+    if !slot.meta.project_name.is_empty() {
+        slot.display_name = slot.meta.project_name.clone();
+    }
+    slot.runtime_only = true;
+    Ok(slot)
 }
 
 pub fn firmware_dir() -> Option<PathBuf> {
