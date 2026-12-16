@@ -92,6 +92,7 @@ pub enum Cmd {
         flash: Arc<Vec<u8>>,
         label: String,
         wifi: bool,
+        sd: bool,
     },
     Key {
         row: u8,
@@ -184,7 +185,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn create(flash: Arc<Vec<u8>>, label: String, wifi: bool) -> Result<Self, String> {
+    fn create(flash: Arc<Vec<u8>>, label: String, wifi: bool, sd: bool, notes: &mut Vec<String>) -> Result<Self, String> {
         unsafe {
             let handle = sim::esp32sim_a_new(8, 0);
             if handle.is_null() {
@@ -218,6 +219,26 @@ impl Session {
             if wifi {
                 let spec = b"ssid=Cardputer-WiFi";
                 let _ = sim::esp32sim_a_wifi(handle, spec.as_ptr(), spec.len(), 1);
+            }
+            if sd {
+                match crate::sdcard::ensure_image() {
+                    Ok(path) => {
+                        let p = path.to_string_lossy();
+                        let rc = sim::esp32sim_a_attach_sd_file(handle, p.as_ptr(), p.len(), 1);
+                        if rc == 0 {
+                            notes.push(format!(
+                                "[SD] 虚拟 microSD 卡已挂载: {} ({} 字节，读写写回镜像)",
+                                path.display(),
+                                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                            ));
+                        } else {
+                            notes.push(format!("[SD] 虚拟 microSD 卡挂载失败 (code {rc}): {}", path.display()));
+                        }
+                    }
+                    Err(e) => notes.push(format!("[SD] 虚拟 microSD 卡不可用: {e}")),
+                }
+            } else {
+                notes.push("[SD] microSD 卡槽为空".into());
             }
             let rc = sim::esp32sim_a_boot(handle, 0);
             if rc != 0 {
@@ -327,9 +348,9 @@ impl Session {
 fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, audio: Arc<AudioBus>) {
     let mut session: Option<Session> = None;
     let mut taps: VecDeque<TapEvent> = VecDeque::new();
-    let mut last_flash: Option<(Arc<Vec<u8>>, String, bool)> = None;
+    let mut last_flash: Option<(Arc<Vec<u8>>, String, bool, bool)> = None;
 
-    let start_session = |flash: Arc<Vec<u8>>, label: String, wifi: bool,
+    let start_session = |flash: Arc<Vec<u8>>, label: String, wifi: bool, sd: bool,
                              session: &mut Option<Session>, shared: &Arc<Mutex<Shared>>| {
         *session = None;
         {
@@ -344,12 +365,16 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, audio: Arc<AudioBus>) {
             sh.frame_ver += 1;
             sh.push_log(Level::Boot, format!("ESP32-S3 CPU booting {label} ({}B Flash)", flash.len()));
         }
-        match Session::create(flash, label, wifi) {
+        let mut notes = Vec::new();
+        match Session::create(flash, label, wifi, sd, &mut notes) {
             Ok(s) => {
                 {
                     let mut sh = shared.lock().unwrap();
                     sh.power = PowerState::Running;
                     sh.detail.clear();
+                    for n in notes {
+                        sh.push_log(Level::Info, n);
+                    }
                 }
                 *session = Some(s);
             }
@@ -368,9 +393,9 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, audio: Arc<AudioBus>) {
         loop {
             match rx.try_recv() {
                 Ok(cmd) => match cmd {
-                    Cmd::Boot { flash, label, wifi } => {
-                        last_flash = Some((flash.clone(), label.clone(), wifi));
-                        start_session(flash, label, wifi, &mut session, &shared);
+                    Cmd::Boot { flash, label, wifi, sd } => {
+                        last_flash = Some((flash.clone(), label.clone(), wifi, sd));
+                        start_session(flash, label, wifi, sd, &mut session, &shared);
                     }
                     Cmd::Key { row, col, down } => {
                         if let Some(s) = session.as_mut() {
@@ -405,13 +430,13 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, audio: Arc<AudioBus>) {
                         }
                     }
                     Cmd::Reset => {
-                        if let Some((flash, label, wifi)) = last_flash.clone() {
+                        if let Some((flash, label, wifi, sd)) = last_flash.clone() {
                             drop(session.take());
                             {
                                 let mut sh = shared.lock().unwrap();
                                 sh.push_log(Level::Boot, "Sent hardware RST to ESP32-S3");
                             }
-                            start_session(flash, label, wifi, &mut session, &shared);
+                            start_session(flash, label, wifi, sd, &mut session, &shared);
                         }
                     }
                     Cmd::Stop => {

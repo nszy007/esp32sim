@@ -20,6 +20,11 @@ pub const PIN_LCD_SCLK: u8 = 36;
 pub const PIN_LCD_CS: u8 = 37;
 pub const PIN_LCD_BL: u8 = 38;
 pub const PIN_TCA_INT: u8 = 11;
+/// microSD socket on the second SPI bus (CS GPIO12, MOSI GPIO14, MISO GPIO39, SCK GPIO40).
+pub const PIN_SD_CS: u8 = 12;
+pub const PIN_SD_MOSI: u8 = 14;
+pub const PIN_SD_MISO: u8 = 39;
+pub const PIN_SD_SCLK: u8 = 40;
 
 /// The Cardputer v1-style 74HC138 GPIO keypad matrix that some firmware (e.g. OnlineFM) scans
 /// even on the -Adv: three address outputs (GPIO 8, 9, 11) select one of eight rows, seven column
@@ -169,6 +174,9 @@ pub struct CardputerAdv {
     keys_down: Vec<u8>,
     /// which matrix column lines are currently driven low (bit i = MATRIX_COL_PINS[i])
     matrix_low_mask: u8,
+    /// Card in the SPI microSD socket, when one is inserted.
+    sd: Option<esp_periph::sdspi::SdSpiCard>,
+    sd_cs_low: bool,
 }
 
 impl Default for CardputerAdv {
@@ -196,6 +204,8 @@ impl CardputerAdv {
             spi_bytes: [0; 4],
             keys_down: Vec::new(),
             matrix_low_mask: 0,
+            sd: None,
+            sd_cs_low: false,
         }
     }
 
@@ -320,6 +330,30 @@ impl CardputerAdv {
         }
         self.probe_prev_clk = clk_high;
     }
+
+    fn lcd_bytes(&mut self, data: &[u8]) {
+        let before = self.panel.pixels_written;
+        for &b in data {
+            self.panel.byte(b);
+        }
+        if self.panel.pixels_written != before {
+            self.frames += 1;
+        }
+    }
+
+    /// A rising edge on the microSD chip select releases the card's transaction state.
+    fn track_sd_cs(&mut self, changes: &[(u8, bool)]) {
+        for &(pin, level) in changes {
+            if pin == PIN_SD_CS {
+                if self.sd_cs_low && level {
+                    if let Some(sd) = &mut self.sd {
+                        sd.deselect();
+                    }
+                }
+                self.sd_cs_low = !level;
+            }
+        }
+    }
 }
 
 impl BoardModel for CardputerAdv {
@@ -329,6 +363,7 @@ impl BoardModel for CardputerAdv {
 
     fn gpio_changes(&mut self, changes: &[(u8, bool)]) {
         self.gpio_events += changes.len() as u64;
+        self.track_sd_cs(changes);
         for &(pin, level) in changes {
             if pin == PIN_LCD_DC {
                 self.panel.dc = level;
@@ -337,6 +372,7 @@ impl BoardModel for CardputerAdv {
     }
 
     fn gpio_output_at(&mut self, cycle: VirtualCycle, changes: &[(u8, bool)], enabled: u64, output: u64) {
+        self.track_sd_cs(changes);
         for &(pin, level) in changes {
             if pin == PIN_LCD_DC {
                 self.panel.dc = level;
@@ -349,22 +385,65 @@ impl BoardModel for CardputerAdv {
         self.apply_matrix_row(cycle, enabled, output);
     }
 
+    fn uses_spi_pins(&self) -> bool {
+        true
+    }
+
     fn spi_tx(&mut self, host: u8, data: &[u8]) {
         if (host as usize) < 4 { self.spi_bytes[host as usize] += data.len() as u64; }
-        if host == 2 || host == 3 {
-            let before = self.panel.pixels_written;
-            for &b in data {
-                self.panel.byte(b);
-            }
-            if self.panel.pixels_written != before {
-                self.frames += 1;
+        if host == 3 {
+            self.lcd_bytes(data);
+        } else if host == 2 {
+            if let Some(sd) = &mut self.sd {
+                for &b in data {
+                    sd.byte(b);
+                }
             }
         }
     }
 
     fn spi_transfer(&mut self, host: u8, tx: &[u8], rx_len: usize) -> Vec<u8> {
-        self.spi_tx(host, tx);
+        if (host as usize) < 4 { self.spi_bytes[host as usize] += tx.len() as u64; }
+        if host == 3 {
+            self.lcd_bytes(tx);
+            return vec![0xff; rx_len];
+        }
+        if host == 2 {
+            if let Some(sd) = &mut self.sd {
+                return sd.transfer(tx, rx_len);
+            }
+            return vec![0xff; rx_len];
+        }
         vec![0xff; rx_len]
+    }
+
+    /// Route a pin-aware SPI transaction by chip select: the microSD socket listens on CS
+    /// GPIO12, the ST7789V2 panel on CS GPIO37 (M5GFX drives it on SPI3). Other chips selects
+    /// on the bus are unselected and read high.
+    fn spi_transfer_pins(&mut self, host: u8, pins: esp_soc::board::SpiPins, tx: &[u8], rx_len: usize) -> Vec<u8> {
+        if (host as usize) < 4 { self.spi_bytes[host as usize] += tx.len() as u64; }
+        if pins.cs & (1u64 << PIN_SD_CS) != 0 {
+            if let Some(sd) = &mut self.sd {
+                return sd.transfer(tx, rx_len);
+            }
+            return vec![0xff; rx_len];
+        }
+        if pins.cs & (1u64 << PIN_LCD_CS) != 0 || host == 3 {
+            self.lcd_bytes(tx);
+            return vec![0xff; rx_len];
+        }
+        vec![0xff; rx_len]
+    }
+
+    fn attach_sd_store(&mut self, store: Box<dyn esp_periph::sdmmc::SdStore>) -> Result<String, String> {
+        let card = esp_periph::sdspi::SdSpiCard::new(store)?;
+        let blocks = card.blocks();
+        self.sd = Some(card);
+        Ok(format!(
+            "SPI microSD on CS=GPIO12: {} blocks ({} MiB)",
+            blocks,
+            blocks * 512 / (1 << 20)
+        ))
     }
 
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> {
@@ -449,6 +528,14 @@ impl BoardModel for CardputerAdv {
             self.probe_reads, self.gpio_events,
             tca.reads, tca.writes, tca.fifo.len()
         ) + &format!("[emu] spi bytes per host: {:?}\n", self.spi_bytes)
+            + &self.sd.as_ref().map_or_else(String::new, |sd| {
+                format!(
+                    "[sdspi] {} commands, {} blocks read, {} blocks written\n",
+                    sd.commands,
+                    sd.blocks_read(),
+                    sd.blocks_written()
+                )
+            })
     }
 }
 

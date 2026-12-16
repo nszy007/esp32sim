@@ -183,6 +183,11 @@ pub trait BoardModel {
     /// A host-delivered keypad event (press/release with the board's own key code) on boards with
     /// a keypad controller such as the TCA8418; false when the board has no such input.
     fn key_event(&mut self, _code: u8, _down: bool) -> bool { false }
+    /// Put a memory card in the board's SPI microSD socket, backed by `store`. Boards without
+    /// such a socket return an error; those with one reply with a short description.
+    fn attach_sd_store(&mut self, _store: Box<dyn esp_periph::sdmmc::SdStore>) -> Result<String, String> {
+        Err("this board has no SPI SD card socket".into())
+    }
 }
 
 pub type Board = Box<dyn BoardModel>;

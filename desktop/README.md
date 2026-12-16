@@ -109,7 +109,10 @@ while (($line = $r.ReadLine()) -ne $null) { Write-Host $line }
 - **电池检测**：GPIO10 / ADC1_CH9 接 1:1 电池分压；板级模型默认在分压点加 2.10 V（等效 4.2 V 满电），M5Unified 的 `Power.getBatteryLevel()` 显示 **100%**。
 - **ES8311 音频**：输出增益滑块（0–100%，作用于宿主播放增益）、音频路由（NS4150B 扬声器 / 3.5mm 耳机孔）、合成波形（SQR/SIN/TRI/SAW）、物理按键音开关（宿主合成 10 ms 键击声）；麦克风源（MEMS 真实麦克风 / 内置信号发生器，桌面版不做实体采集，仅固件寄存器模型）。
 - **Wi-Fi 热点与 NAT**：`Cardputer-WiFi` 开放热点，NAT 直接使用宿主机真实网络（TCP/UDP/DNS 走系统 socket 与 getaddrinfo）；开关切换会重启当前固件生效。
-- **虚拟 microSD 卡**：卡槽开关（桌面版为板级寄存器模型，不挂载持久 FAT16 镜像）。
+- **虚拟 microSD 卡（真正可用）**：SPI 存储卡挂在 CS=GPIO12、MOSI=GPIO14、MISO=GPIO39、SCK=GPIO40；镜像为程序目录下的 `virtual_sdcard.img`（首次插入自动创建并格式化 32 MiB FAT16，体积不足/非 512 字节倍数会报错；删除该文件即可重新生成新卡）。
+  - 扇区按需从镜像文件直读、写入直接写回该镜像（不把整卡载入内存）；支持 Arduino `SD.h` / ESP-IDF `sdspi` 等固件的挂载、目录遍历、读写/多块读写、删除、格式化。
+  - 外设页实时显示容量、根目录项数与文件名（8.3 短名，悬停镜像行可看完整路径）；切换卡槽开关会重启当前固件以重新挂载/弹出。
+  - 需要在电脑上放文件时：用支持 FAT16 镜像挂载的工具打开 `virtual_sdcard.img` 编辑，或让固件自己创建。
 - **应用版本与构建信息**。
 
 ## 实现说明
@@ -118,6 +121,7 @@ while (($line = $r.ReadLine()) -ne $null) { Write-Host $line }
 - **仿真线程**：独立线程按墙钟节拍调用 `esp32sim_a_run`，通过通道接收按键/G0/串口/启停/复位命令，共享帧缓冲、日志与状态给界面线程。
 - **显示**：ESP32 输出的 240×135 RGB565 帧转成纹理，按 Android 版标定比例叠进整机照片的玻璃窗口；键盘热区按照片坐标覆盖。
 - **音频**：I2S PCM 进入 0.5 s 环形缓冲，经 `cpal` 输出到默认 Windows 音频设备（48 kHz，最近邻重采样到设备采样率，内置 0.5 s 缓冲上限）。
+- **虚拟 microSD 卡**：内核 `esp_periph::sdspi::SdSpiCard` 实现 SPI 模式 SD 卡协议（CMD0/8/55/41/58/59/16/6/9/10/13/3/17/18/23/24/25/12/32/33/38、ACMD6/13/23/42/51，R1/R2/R3/R6/R7、数据令牌 `0xFE/0xFC/0xFD`、CRC16 校验、512 字节块）；`CardputerAdv` 按 CS 引脚把 host 2（SD）与 host 3（ST7789 屏）分开路由，`BoardModel::attach_sd_store` 挂载。镜像通过主机接口 `esp32sim_a_attach_sd_file` 以 `FileStore::write_through` 打开，逐块读写同一镜像文件（不整卡入内存）；格式与安卓版一致（32 MiB FAT16 超软盘布局）。
 - **照片/图标**：来自 Android 工程 `res/drawable-nodpi/cardputer_adv_photo.webp`、`keybed.webp` 与启动图标（裁剪居中生成 `icon.png` 窗口图标与多尺寸 `app.ico`），后内嵌。
 - **无控制台 + exe 资源**：Release 构建启用 `#![windows_subsystem = "windows"]`；`build.rs` 调用 Windows SDK
   的 `rc.exe` 把 `app.rc`（图标 + 版本信息）编译为 `.res` 并通过 `cargo:rustc-link-arg` 交给链接器。
@@ -133,6 +137,7 @@ _esp32sim/desktop/
 │  ├─ main.rs       egui/eframe 界面：自适应布局、顶栏、物理键、整机/放大视图、键盘输入、三页调试台
 │  ├─ emu.rs        仿真线程 + esp32sim 主机接口封装（帧/音频/串口/日志/命令）
 │  ├─ audio.rs      cpal 输出与键击音合成
+│  ├─ sdcard.rs     程序目录 virtual_sdcard.img 的 FAT16 格式化/检查/根目录解析
 │  ├─ serial_net.rs 串口日志本机 TCP 桥（多客户端广播 + 回注 UART0）
 │  └─ firmware.rs   .bin 解析、Flash 镜像重建、固件槽持久化
 └─ assets/

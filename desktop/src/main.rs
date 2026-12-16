@@ -8,6 +8,7 @@
 mod audio;
 mod emu;
 mod firmware;
+mod sdcard;
 mod serial_net;
 
 use std::collections::{HashMap, HashSet};
@@ -161,6 +162,9 @@ struct App {
     powered_on: bool,
     wifi_enabled: bool,
     sd_enabled: bool,
+    /// Cached `virtual_sdcard.img` info for the hardware tab (refreshed once a second).
+    sd_info: Option<sdcard::SdImageInfo>,
+    sd_info_at: Instant,
     backlight_pwm: i32,
     scanline: bool,
     volume: i32,
@@ -478,6 +482,8 @@ impl App {
             powered_on: true,
             wifi_enabled: true,
             sd_enabled: true,
+            sd_info: None,
+            sd_info_at: t0 - Duration::from_secs(2),
             backlight_pwm: 230,
             scanline: true,
             volume: 72,
@@ -606,6 +612,7 @@ impl App {
             flash: slot.flash.clone(),
             label: slot.display_name.clone(),
             wifi: self.wifi_enabled,
+            sd: self.sd_enabled,
         });
     }
 
@@ -1013,6 +1020,18 @@ impl App {
             if now >= *until {
                 self.toast = None;
             }
+        }
+        if now.duration_since(self.sd_info_at) >= Duration::from_secs(1) {
+            self.sd_info_at = now;
+            self.sd_info = if self.sd_enabled {
+                Some(sdcard::inspect().unwrap_or_else(|_| sdcard::SdImageInfo {
+                    path: sdcard::image_path(),
+                    size_bytes: 0,
+                    root_files: Vec::new(),
+                }))
+            } else {
+                None
+            };
         }
         // scripted screenshot / auto exit
         if let Some(at) = self.shot_at {
@@ -2050,20 +2069,63 @@ impl App {
 
                 // 4. Virtual SD card
                 let mut sd = self.sd_enabled;
+                let sd_info = self.sd_info.clone();
+                let sd_path = sdcard::image_path();
                 Self::section(ui, "虚拟 microSD 卡 · SPI (CS=GPIO12)", |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(if sd { "卡槽已选择虚拟卡（桌面版仅寄存器模型）" } else { "microSD 卡槽未插卡" })
+                                RichText::new(if sd { "32MB FAT16 · 已插入（镜像读写写回）" } else { "microSD 卡槽未插卡" })
                                     .size(12.0)
                                     .strong()
-                                    .color(C_WHITE),
+                                    .color(if sd { C_WHITE } else { C_MUTED }),
                             );
-                            ui.label(
-                                RichText::new("桌面版未挂载持久化 FAT16 镜像，SD 命令由板级模型模拟应答")
-                                    .size(10.5)
-                                    .color(C_MUTED),
-                            );
+                            if sd {
+                                if let Some(info) = &sd_info {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "镜像: {}（程序目录）· {} MB · 根目录 {} 项",
+                                            sdcard::IMAGE_NAME,
+                                            info.size_mb(),
+                                            info.root_files.len()
+                                        ))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(C_CYAN),
+                                    )
+                                    .on_hover_text(info.path.display().to_string());
+                                    if !info.root_files.is_empty() {
+                                        let names: Vec<&str> = info.root_files.iter().take(8).map(String::as_str).collect();
+                                        let more = info.root_files.len().saturating_sub(names.len());
+                                        let mut text = format!("文件: {}", names.join(" · "));
+                                        if more > 0 {
+                                            text.push_str(&format!(" 等 {} 项", info.root_files.len()));
+                                        }
+                                        ui.label(RichText::new(text).size(10.5).color(C_MUTED));
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("镜像: {}（程序目录）", sdcard::IMAGE_NAME))
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(C_CYAN),
+                                    )
+                                    .on_hover_text(sd_path.display().to_string());
+                                }
+                                ui.label(
+                                    RichText::new("扇区按需直读直写该镜像（不整卡载入内存），切换插拔会重启当前固件")
+                                        .size(10.0)
+                                        .color(C_MUTED),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("镜像: {}（程序目录，插卡时自动创建 32MB FAT16）", sdcard::IMAGE_NAME))
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(C_MUTED),
+                                )
+                                .on_hover_text(sd_path.display().to_string());
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if Self::toggle(ui, &mut sd) {
@@ -2074,10 +2136,18 @@ impl App {
                 });
                 if sd_changed {
                     self.sd_enabled = sd;
+                    self.sd_info_at = Instant::now() - Duration::from_secs(2);
                     self.push_local_log(
                         Level::Info,
-                        if sd { "[SD] 虚拟 microSD 卡已插入 (CS=GPIO12)" } else { "[SD] 虚拟 microSD 卡已弹出" },
+                        if sd {
+                            format!("[SD] 虚拟 microSD 卡已插入 ({})", sdcard::image_path().display())
+                        } else {
+                            "[SD] 虚拟 microSD 卡已弹出".to_string()
+                        },
                     );
+                    if self.powered_on && self.flash_job.is_none() {
+                        self.reboot_active();
+                    }
                 }
 
                 // 5. Version / build info

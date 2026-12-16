@@ -588,3 +588,48 @@ pub unsafe extern "C" fn esp32sim_a_i2c_transactions(e: *mut Emu, bus: u32) -> u
     let e = unsafe { &*e };
     e.m.bus.periph.i2c[(bus as usize).min(1)].transactions
 }
+
+
+/// Insert a microSD card in the board's SPI socket, backed by an image file on the host: sectors
+/// are read from and written to `path` on demand (never loaded whole into memory). `write_through`
+/// nonzero writes sectors back to the file immediately; 0 keeps writes in a copy-on-write overlay.
+/// Returns 0 on success, 1 for a bad argument/UTF-8 path, 2 if the file cannot be opened, 3 if the
+/// board has no SPI SD socket, 4 if the image is too small (needs at least 512 KiB).
+///
+/// # Safety
+/// `e` must be live and exclusively borrowed; `path` must be readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_a_attach_sd_file(
+    e: *mut Emu,
+    path: *const u8,
+    len: usize,
+    write_through: u32,
+) -> u32 {
+    let e = unsafe { &mut *e };
+    if path.is_null() || len == 0 {
+        return 1;
+    }
+    let raw = unsafe { std::slice::from_raw_parts(path, len) };
+    let Ok(path) = std::str::from_utf8(raw) else {
+        return 1;
+    };
+    let store = if write_through != 0 {
+        esp_periph::sdmmc::FileStore::write_through(path)
+    } else {
+        esp_periph::sdmmc::FileStore::copy_on_write(path)
+    };
+    let Ok(store) = store else {
+        return 2;
+    };
+    let store: Box<dyn esp_periph::sdmmc::SdStore> = Box::new(store);
+    match e.m.bus.board.attach_sd_store(store) {
+        Ok(what) => {
+            log(&format!("[SD] {what}"));
+            0
+        }
+        Err(msg) => {
+            log(&format!("[SD] attach failed: {msg}"));
+            if msg.contains("512 KiB") || msg.contains("at least") { 4 } else { 3 }
+        }
+    }
+}
