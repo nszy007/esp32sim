@@ -7,6 +7,7 @@ target/
 *.wav
 *.png
 !web/assets/*
+!desktop/assets/*.png
 hw/*.bin
 hw/*.dump
 hw/*trace*.txt
