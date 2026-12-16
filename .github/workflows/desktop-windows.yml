@@ -27,13 +27,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build CardputerAdvSim.exe
-        run: cargo build --release -p cardputer-adv-desktop
+        run: cargo build --release --manifest-path desktop/Cargo.toml
 
       - name: Package artifact
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/CardputerAdvSim.exe dist/CardputerAdvSim.exe
+          Copy-Item desktop/target/release/CardputerAdvSim.exe dist/CardputerAdvSim.exe
           Copy-Item desktop/README.md dist/README.md
           Compress-Archive -Path dist/* -DestinationPath CardputerAdvSim-windows-x64.zip
 

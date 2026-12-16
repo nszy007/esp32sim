@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["emu-core", "esp-periph", "esp-soc", "xtensa-lx7", "esp32s3", "cli", "wasm", "wasm-jit", "riscv-rv32", "esp32c3", "esp32c6", "esp32", "esp32p4", "esp32s31", "android", "desktop"]
+members = ["emu-core", "esp-periph", "esp-soc", "xtensa-lx7", "esp32s3", "cli", "wasm", "wasm-jit", "riscv-rv32", "esp32c3", "esp32c6", "esp32", "esp32p4", "esp32s31", "android"]
+# The Windows desktop workbench is a standalone package (its GUI/audio crates need Windows), built
+# with `cargo build --release --manifest-path desktop/Cargo.toml`.
+exclude = ["desktop"]
 
 [workspace.package]
 version = "0.4.0"
