@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! CardputerAdv Windows 桌面模拟器 — 原生 Rust 工作台（egui/eframe）+ esp32sim ESP32-S3 内核。
 //!
 //! 界面参照 Android 版 CardputerAdv 模拟器：整机外观 + 实时屏幕 + 可点击 4x14 键盘 + 顶边
@@ -23,7 +25,7 @@ use firmware::FirmwareSlot;
 const APP_VERSION: &str = "1.0.0";
 const PHOTO_PNG: &[u8] = include_bytes!("../assets/cardputer_adv_photo.png");
 const KEYBED_PNG: &[u8] = include_bytes!("../assets/cardputer_adv_keybed.png");
-const ICON_JPG: &[u8] = include_bytes!("../assets/icon.jpg");
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 // ---- palette (same as the Android workbench theme) ----
 const C_BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x16);
@@ -198,10 +200,11 @@ struct CliArgs {
     tab: Option<String>,
     enlarged: bool,
     no_drawer: bool,
+    size: Option<(f32, f32)>,
 }
 
 fn parse_args() -> CliArgs {
-    let mut args = CliArgs { shot: None, after: 6.0, keys: None, duration: None, tab: None, enlarged: false, no_drawer: false };
+    let mut args = CliArgs { shot: None, after: 6.0, keys: None, duration: None, tab: None, enlarged: false, no_drawer: false, size: None };
     let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < argv.len() {
@@ -233,6 +236,14 @@ fn parse_args() -> CliArgs {
             "--no-drawer" => {
                 args.no_drawer = true;
                 i += 1;
+            }
+            "--size" if i + 1 < argv.len() => {
+                if let Some((w, h)) = argv[i + 1].split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                        args.size = Some((w, h));
+                    }
+                }
+                i += 2;
             }
             _ => i += 1,
         }
@@ -1171,16 +1182,20 @@ impl App {
     // UI: chassis
     // ---------------------------------------------------------------------------------------
 
-    fn chassis(&mut self, ui: &mut Ui) {
-        let avail_w = ui.available_width();
-        let max_w = (avail_w - 8.0).min(620.0);
+    fn chassis(&mut self, ui: &mut Ui, area: Vec2) {
+        let (outer, _) = ui.allocate_exact_size(area, Sense::hover());
         let pointer = ui.ctx().input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.hover_pos()));
         let (pressed_now, released_now, hover_pos) = pointer;
 
         if !self.enlarged {
-            let w = max_w;
-            let h = w * 558.0 / 866.0;
-            let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, h), Sense::hover());
+            // Fit the photo chassis into the allotted area keeping its 866:558 aspect.
+            let aspect = 866.0 / 558.0;
+            let mut w = outer.width().max(1.0);
+            let mut h = w / aspect;
+            if h > outer.height() {
+                h = outer.height().max(1.0);
+                w = h * aspect;
+            }
             let rect = Rect::from_center_size(outer.center(), Vec2::new(w, h));
             let painter = ui.painter_at(rect);
             painter.image(self.photo_tex.id(), rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
@@ -1251,14 +1266,14 @@ impl App {
                 }
             }
         } else {
-            // Enlarged screen + photo keybed
-            let w = max_w;
+            // Enlarged screen + photo keybed, fitted into the allotted area.
             let pad = 8.0;
+            let max_by_height = ((outer.height() - 34.0).max(120.0)) / 0.9431;
+            let w = outer.width().min(max_by_height).max(120.0);
             let head_h = (w - pad * 2.0) * 135.0 / 240.0 + 24.0;
             let keybed_w = w - pad * 2.0;
             let keybed_h = keybed_w * 322.0 / 846.0;
             let total_h = pad + head_h + 10.0 + keybed_h + pad;
-            let (outer, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
             let rect = Rect::from_center_size(outer.center(), Vec2::new(w, total_h));
             let painter = ui.painter_at(rect);
             // matte silver card
@@ -1424,8 +1439,8 @@ impl App {
         let mut action_delete: Option<usize> = None;
         let mut action_import = false;
         let mut action_offset: Option<&'static str> = None;
+        let _ = content;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_min_size(content);
             egui::Frame::none().inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let btn = egui::Button::new(
@@ -1780,8 +1795,8 @@ impl App {
         let mut sd_changed = false;
         let mut gain_changed = false;
         let mut route_changed = false;
+        let _ = content;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_min_size(content);
             egui::Frame::none().inner_margin(Margin::symmetric(12.0, 10.0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
@@ -2029,7 +2044,7 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::none()
                     .fill(C_BG)
-                    .inner_margin(Margin::symmetric(8.0, 6.0)),
+                    .inner_margin(Margin::symmetric(10.0, 8.0)),
             )
             .show(ctx, |ui| {
                 // anti-static workbench grid mat
@@ -2051,28 +2066,93 @@ impl eframe::App for App {
                 }
 
 
-                // Left-aligned workbench column (max 640 px) centered horizontally
-                let outer_w = ui.available_width();
-                let col_w = outer_w.min(640.0);
-                let pad = ((outer_w - col_w) / 2.0).max(0.0);
-                egui::Frame::none()
-                    .outer_margin(Margin { left: pad, right: pad, top: 0.0, bottom: 0.0 })
-                    .show(ui, |ui| {
-                        if !self.fullscreen {
-                            self.top_bar(ui);
-                            ui.add_space(2.0);
-                        }
-                        self.edge_bar(ui);
-                        self.chassis(ui);
-                        if !self.fullscreen {
-                            ui.add_space(2.0);
-                            self.quick_strip(ui);
-                            if self.drawer_open {
-                                ui.add_space(6.0);
+                // Full-width workbench: wide windows put the debug drawer on the right
+                // (landscape layout); narrower/taller windows keep it below the chassis.
+                if !self.fullscreen {
+                    self.top_bar(ui);
+                    ui.add_space(2.0);
+                }
+                let full = ui.available_size();
+                let landscape = full.x > full.y * 1.15 && full.y > 280.0;
+                if landscape && !self.fullscreen && self.drawer_open {
+                    let gap = 8.0;
+                    let drawer_w = (full.x * 0.36)
+                        .clamp(330.0, 560.0)
+                        .min((full.x - 360.0).max(200.0));
+                    let left_w = (full.x - drawer_w - gap).max(120.0);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_w, full.y),
+                            Layout::top_down(Align::Center),
+                            |ui| {
+                                ui.set_width(left_w);
+                                ui.set_height(full.y);
+                                let y0 = ui.available_height();
+                                self.edge_bar(ui);
+                                let edge_used = y0 - ui.available_height();
+                                let avail_h = (full.y - edge_used).max(100.0);
+                                let strip_h = 42.0;
+                                let max_h = (avail_h - strip_h - 12.0).max(140.0);
+                                let fitted_h = if self.enlarged {
+                                    max_h
+                                } else {
+                                    left_w / (866.0 / 558.0)
+                                };
+                                let chassis_h = fitted_h.min(max_h);
+                                let pad_top = ((avail_h - (chassis_h + 2.0 + strip_h)) / 2.0).max(0.0);
+                                ui.add_space(pad_top);
+                                self.chassis(ui, Vec2::new(left_w, chassis_h));
+                                ui.add_space(2.0);
+                                self.quick_strip(ui);
+                            },
+                        );
+                        ui.add_space(gap - 2.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(drawer_w, full.y),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(drawer_w);
+                                ui.set_height(full.y);
                                 self.drawer(ui);
-                            }
-                        }
+                            },
+                        );
                     });
+                } else {
+                    if !self.fullscreen {
+                        self.edge_bar(ui);
+                        ui.add_space(2.0);
+                    }
+                    let after_edge = ui.available_height();
+                    let strip_block = if self.fullscreen { 0.0 } else { 46.0 };
+                    let min_drawer = if !self.fullscreen && self.drawer_open { 190.0 } else { 0.0 };
+                    let max_chassis = (after_edge - strip_block - min_drawer - 6.0).max(140.0);
+                    let avail_w = ui.available_width();
+                    let fitted = if self.enlarged {
+                        (avail_w - 16.0).max(120.0) * 0.9431 + 34.9
+                    } else {
+                        avail_w / (866.0 / 558.0)
+                    };
+                    let chassis_h = fitted.min(max_chassis);
+                    self.chassis(ui, Vec2::new(avail_w, chassis_h));
+                    if !self.fullscreen {
+                        ui.add_space(2.0);
+                        self.quick_strip(ui);
+                        if self.drawer_open {
+                            ui.add_space(6.0);
+                            let w = ui.available_width();
+                            let h = ui.available_height().max(100.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(w, h),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(w);
+                                    ui.set_height(h);
+                                    self.drawer(ui);
+                                },
+                            );
+                        }
+                    }
+                }
             });
 
         self.toast_overlay(ctx);
@@ -2081,17 +2161,18 @@ impl eframe::App for App {
 }
 
 fn load_icon() -> Option<Arc<egui::IconData>> {
-    let img = image::load_from_memory(ICON_JPG).ok()?.to_rgba8();
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     Some(Arc::new(egui::IconData { rgba: img.into_raw(), width, height }))
 }
 
 fn main() -> eframe::Result<()> {
     let args = parse_args();
+    let (w, h) = args.size.unwrap_or((1280.0, 860.0));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CardputerAdv 模拟器")
-        .with_inner_size([1000.0, 960.0])
-        .with_min_inner_size([880.0, 780.0]);
+        .with_inner_size([w, h])
+        .with_min_inner_size([880.0, 640.0]);
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }

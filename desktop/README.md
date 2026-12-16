@@ -7,18 +7,24 @@
 
 ## 运行
 
-- 双击 `CardputerAdvSim.exe`（或 `run.bat`）。
+- 双击 `CardputerAdvSim.exe`（或 `run.bat`）。**GUI 子系统程序，不弹控制台黑框**；exe 与任务栏图标为
+  Android 版模拟器图标（多尺寸 `.ico` 资源 + 版本信息已嵌入 exe）。
+- 默认窗口 1280×860，可任意拖拽缩放，界面按窗口比例自适应：
+  - **宽屏/横屏**：整机外观占满左侧并按比例放大，调试台停靠右侧（接近 Android 横屏工作台）；
+  - **竖屏/窄窗**：整机外观、快捷条在上，调试台占满下方剩余高度；放不下时整机等比缩放；
+  - 不再有固定 640 px 宽度上限与两侧黑边。
 - 命令行可选参数（也用于自动化截图/自检）：
 
   ```
-  CardputerAdvSim.exe [--shot out.png --after 8] [--keys "16:click:2:13:150;24:key:L:130"]
+  CardputerAdvSim.exe [--size 1280x860] [--shot out.png --after 8]
+                      [--keys "16:click:2:13:150;24:key:L:130"]
                       [--tab flasher|serial|hardware] [--enlarged] [--no-drawer] [--duration 30]
   ```
 
   `--keys` 按秒执行输入：`秒:click:行:列[:按住ms]` 点击虚拟键盘；`秒:key:键名[:按住ms]` 模拟电脑键盘
-  （键名如 `L`、`Enter`、`ArrowDown`、`Escape`、`1` 等）。
+  （键名如 `L`、`Enter`、`ArrowDown`、`Escape`、`1` 等）；`--size` 指定初始窗口逻辑尺寸。
 
-单文件 exe（约 11 MB），ROM、OnlineFM 出厂固件、整机照片与键盘照片全部内嵌，无需额外资源目录。
+单文件 exe（约 11 MB），ROM、OnlineFM 出厂固件、整机照片、键盘照片与图标全部内嵌，无需额外资源目录。
 
 ## 界面与操作
 
@@ -66,21 +72,25 @@
 - **仿真线程**：独立线程按墙钟节拍调用 `esp32sim_a_run`，通过通道接收按键/G0/串口/启停/复位命令，共享帧缓冲、日志与状态给界面线程。
 - **显示**：ESP32 输出的 240×135 RGB565 帧转成纹理，按 Android 版标定比例叠进整机照片的玻璃窗口；键盘热区按照片坐标覆盖。
 - **音频**：I2S PCM 进入 0.5 s 环形缓冲，经 `cpal` 输出到默认 Windows 音频设备（48 kHz，最近邻重采样到设备采样率，内置 0.5 s 缓冲上限）。
-- **照片/图标**：来自 Android 工程 `res/drawable-nodpi/cardputer_adv_photo.webp`、`keybed.webp` 与启动图标，转 PNG/JPG 后内嵌。
+- **照片/图标**：来自 Android 工程 `res/drawable-nodpi/cardputer_adv_photo.webp`、`keybed.webp` 与启动图标（裁剪居中生成 `icon.png` 窗口图标与多尺寸 `app.ico`），后内嵌。
+- **无控制台 + exe 资源**：Release 构建启用 `#![windows_subsystem = "windows"]`；`build.rs` 调用 Windows SDK
+  的 `rc.exe` 把 `app.rc`（图标 + 版本信息）编译为 `.res` 并通过 `cargo:rustc-link-arg` 交给链接器。
 
 ## 目录结构
 
 ```
 _esp32sim/desktop/
 ├─ Cargo.toml
+├─ build.rs         Windows 资源编译（查找 rc.exe，编译 app.rc 并链接 .res）
+├─ app.rc           图标 + 版本信息资源
 ├─ src/
-│  ├─ main.rs       egui/eframe 界面：顶栏、物理键、整机/放大视图、键盘输入、三页调试台
+│  ├─ main.rs       egui/eframe 界面：自适应布局、顶栏、物理键、整机/放大视图、键盘输入、三页调试台
 │  ├─ emu.rs        仿真线程 + esp32sim 主机接口封装（帧/音频/串口/日志/命令）
 │  ├─ audio.rs      cpal 输出与键击音合成
 │  └─ firmware.rs   .bin 解析、Flash 镜像重建、固件槽持久化
 └─ assets/
    ├─ cardputer_adv_photo.png / cardputer_adv_keybed.png
-   ├─ icon.jpg
+   ├─ app.ico / icon.png     exe 图标（Android 启动图标裁剪为多尺寸 ico）与窗口图标
    ├─ rom.elf               ESP32-S3 rev0 mask ROM
    └─ factory_flash.bin     出厂 OnlineFM 合并 Flash 镜像
 ```
@@ -93,4 +103,5 @@ cargo build --release -p cardputer-adv-desktop
 # 产物: target/release/CardputerAdvSim.exe
 ```
 
-依赖：Rust 稳定版 MSVC 工具链（Windows 链接器）。首次构建会拉取 eframe/egui、cpal、rfd、image、sha2、md-5 等 crate。
+依赖：Rust 稳定版 MSVC 工具链 + Windows SDK（`rc.exe` 用于嵌入图标/版本信息；可用环境变量 `RC` 显式指定）。
+首次构建会拉取 eframe/egui、cpal、rfd、image、sha2、md-5 等 crate。
