@@ -1593,11 +1593,19 @@ impl App {
                             });
                         });
                     });
-                    let r = resp.response.interact(Sense::click());
-                    if r.clicked() && action_flash.is_none() && action_delete.is_none() {
+                    // Card selection is derived from the raw pointer click inside the card rect
+                    // instead of an overlaid `.interact(Sense::click())`: an interact registered
+                    // after the children is hit-tested on top and would swallow the button /
+                    // delete clicks inside the card.
+                    let card_rect = resp.response.rect;
+                    let clicked_inside = ui.input(|i| {
+                        i.pointer.primary_clicked()
+                            && i.pointer.interact_pos().is_some_and(|p| card_rect.contains(p))
+                    });
+                    if clicked_inside && action_flash.is_none() && action_delete.is_none() {
                         action_select = Some(idx);
                     }
-                    if r.hovered() {
+                    if resp.response.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     ui.add_space(6.0);
