@@ -287,7 +287,8 @@ fn key_from_name(name: &str) -> Option<Key> {
         "Minus" => Key::Minus, "Equals" => Key::Equals, "Semicolon" => Key::Semicolon,
         "Quote" => Key::Quote, "Comma" => Key::Comma, "Period" => Key::Period, "Slash" => Key::Slash,
         "OpenBracket" => Key::OpenBracket, "CloseBracket" => Key::CloseBracket,
-        "Backslash" => Key::Backslash,
+        "Backslash" => Key::Backslash, "Backtick" => Key::Backtick, "Plus" => Key::Plus,
+        "Colon" => Key::Colon, "Questionmark" => Key::Questionmark, "Pipe" => Key::Pipe,
         _ => return None,
     })
 }
@@ -799,10 +800,16 @@ impl App {
     }
 
     /// Map a host PC key to the Cardputer key matrix. `with_fn` keys are pressed as Fn+target.
+    /// Native events are mapped by physical key first (the guest firmware applies its own Shift
+    /// layer), so a logical `+` on Shift+= arrives as physical `Equals` + the Aa modifier. The
+    /// shifted symbol variants (`Plus`, `Colon`, `Questionmark`, `Pipe`) are kept as fallbacks
+    /// for hosts without physical keys (or the numpad `+`), synthesizing the Aa shift there.
     fn host_key_map(key: Key) -> Option<(Vec<(u8, u8)>, bool)> {
         let single = |r: u8, c: u8| Some((vec![(r, c)], false));
         let fn_combo = |r: u8, c: u8| Some((vec![(2, 0), (r, c)], true));
+        let shifted = |r: u8, c: u8| Some((vec![(2, 1), (r, c)], true));
         match key {
+            Key::Backtick => single(0, 0),
             Key::Num1 => single(0, 1), Key::Num2 => single(0, 2), Key::Num3 => single(0, 3),
             Key::Num4 => single(0, 4), Key::Num5 => single(0, 5), Key::Num6 => single(0, 6),
             Key::Num7 => single(0, 7), Key::Num8 => single(0, 8), Key::Num9 => single(0, 9),
@@ -827,6 +834,11 @@ impl App {
             Key::F4 => fn_combo(0, 4), Key::F5 => fn_combo(0, 5), Key::F6 => fn_combo(0, 6),
             Key::F7 => fn_combo(0, 7), Key::F8 => fn_combo(0, 8), Key::F9 => fn_combo(0, 9),
             Key::F10 => fn_combo(0, 10), Key::F11 => fn_combo(0, 11), Key::F12 => fn_combo(0, 12),
+            // Shifted symbols whose logical key replaces the physical key before Aa arrives.
+            Key::Plus => shifted(0, 12),         // Shift+= / numpad +
+            Key::Colon => shifted(2, 11),        // Shift+;
+            Key::Questionmark => shifted(3, 12), // Shift+/
+            Key::Pipe => shifted(1, 13),         // Shift+\
             _ => None,
         }
     }
@@ -860,9 +872,13 @@ impl App {
         if !typing {
             let events = ctx.input(|i| i.events.clone());
             for ev in events {
-                if let egui::Event::Key { key, pressed, repeat, .. } = ev {
+                if let egui::Event::Key { key, physical_key, pressed, repeat, .. } = ev {
                     if !repeat {
-                        self.host_key(key, pressed);
+                        // Prefer the physical key position: with Shift held, egui/winit report
+                        // shifted logical keys (Key::Plus / Colon / Questionmark / Pipe), while
+                        // the Cardputer keyboard is a fixed US matrix whose firmware produces
+                        // the shifted character from the Aa (Shift) modifier + physical key.
+                        self.host_key(physical_key.unwrap_or(key), pressed);
                     }
                 }
             }
@@ -2287,4 +2303,28 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, args)))),
     )
+}
+
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    fn coords(key: Key) -> Option<Vec<(u8, u8)>> {
+        App::host_key_map(key).map(|(c, _)| c)
+    }
+
+    #[test]
+    fn shifted_symbol_keys_and_backtick_are_mapped() {
+        // The physical keys used by Shift+symbols on a US layout.
+        assert_eq!(coords(Key::Equals), Some(vec![(0, 12)]));
+        assert_eq!(coords(Key::Plus), Some(vec![(2, 1), (0, 12)]));
+        assert_eq!(coords(Key::Semicolon), Some(vec![(2, 11)]));
+        assert_eq!(coords(Key::Colon), Some(vec![(2, 1), (2, 11)]));
+        assert_eq!(coords(Key::Slash), Some(vec![(3, 12)]));
+        assert_eq!(coords(Key::Questionmark), Some(vec![(2, 1), (3, 12)]));
+        assert_eq!(coords(Key::Backslash), Some(vec![(1, 13)]));
+        assert_eq!(coords(Key::Pipe), Some(vec![(2, 1), (1, 13)]));
+        assert_eq!(coords(Key::Backtick), Some(vec![(0, 0)]));
+    }
 }

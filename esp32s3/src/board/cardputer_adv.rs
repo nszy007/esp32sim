@@ -396,6 +396,14 @@ impl BoardModel for CardputerAdv {
         true
     }
 
+    /// The LiPo battery (1750 mAh) feeds a 1:1 divider into GPIO10 / ADC1 channel 9; M5Unified
+    /// reads the pad, doubles it (`_adc_ratio = 2.0`) and maps 3300..4150 mV to 0..100 %. Holding
+    /// the pad at 2.10 V models a full 4.2 V battery, so M5Unified's Power reports 100 % instead
+    /// of an empty pack.
+    fn analog_inputs(&self) -> &'static [(u8, f32)] {
+        &[(10, 2.10)]
+    }
+
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let irq = self.tca.lock().unwrap().irq_asserted();
         vec![

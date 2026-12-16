@@ -344,6 +344,9 @@ impl SocBus {
         for (pin, level) in self.board.input_levels() {
             self.irq_dirty |= self.periph.gpio.set_input(pin, level);
         }
+        for &(pin, volts) in self.board.analog_inputs() {
+            esp_soc::SocBus::analog_set(self, pin, esp_periph::AnalogSource::Const(volts));
+        }
         // Restored input edges and the board's own deadline can activate device work.
         self.refresh_tick_budget();
         for pin in self.board.released_inputs() { esp_soc::SocBus::gpio_release_input(self, pin); }

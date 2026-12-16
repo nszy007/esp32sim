@@ -122,6 +122,9 @@ pub trait BoardModel {
     fn touch_irq(&self) -> Option<(u8, bool)> { None }
     /// Current board-driven GPIO input levels, used to reconnect a persistent board after reset.
     fn input_levels(&self) -> Vec<(u8, bool)> { Vec::new() }
+    /// Constant analog pad voltages (pin, volts) the board's wiring holds, applied when the board
+    /// is attached — e.g. a battery divider feeding an ADC pin. Host scripts may still override them.
+    fn analog_inputs(&self) -> &'static [(u8, f32)] { &[] }
     /// GPIO pins the board pulls low (bit n = GPIO n), so an undriven pad reads low there rather
     /// than high: a motor or LED driver whose gate has a pull-down. Chips that resolve undriven
     /// pads for the board (the S31) use it.
