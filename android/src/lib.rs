@@ -350,7 +350,7 @@ pub unsafe extern "C" fn esp32sim_a_g0(e: *mut Emu, pressed: u32) {
 #[no_mangle]
 pub unsafe extern "C" fn esp32sim_a_set_quantum(e: *mut Emu, instructions: u32) -> u32 {
     let e = unsafe { &mut *e };
-    if !(64..=4096).contains(&instructions) || instructions % 64 != 0 {
+    if !(64..=4096).contains(&instructions) || !instructions.is_multiple_of(64) {
         return 1;
     }
     e.m.quantum = u64::from(instructions);
@@ -455,7 +455,7 @@ pub unsafe extern "C" fn esp32sim_a_audio(e: *mut Emu, out: *mut i16, cap: usize
     let src = &pcm[pcm.len() - new..pcm.len() - new + take];
     // SAFETY: `take <= cap` and the source slice is inside `pcm`.
     unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out, take) };
-    e.audio_sent = frames.checked_sub((new - take) as u64).unwrap_or(0);
+    e.audio_sent = frames.saturating_sub((new - take) as u64);
     take as u32
 }
 
